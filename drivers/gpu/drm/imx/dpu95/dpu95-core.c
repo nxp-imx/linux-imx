@@ -37,6 +37,7 @@ static const char * const dpu95_unit_names[] = {
 	"HScaler",
 	"LayerBlend",
 	"LocalDimming",
+	"LUT3D",
 	"VScaler",
 };
 

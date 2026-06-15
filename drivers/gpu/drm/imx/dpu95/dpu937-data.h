@@ -19,6 +19,7 @@ static const struct dpu95_units *dpu937_all_units[] = {
 	&dpu952_dpu_fls,
 	&dpu952_dpu_fys,
 	&dpu952_dpu_hss,
+	&dpu952_dpu_l3s,
 	&dpu952_dpu_lbs,
 	&dpu952_dpu_vss,
 };
