@@ -200,6 +200,21 @@ static const struct dpu95_units dpu952_dpu_hss = {
 	.hw_init	= dpu95_hs_hw_init,
 };
 
+/* LUT3D */
+static const unsigned int dpu952_l3_ids[] = {0, 1};
+static const enum dpu95_unit_type dpu952_l3_types[] = {DPU95_DISP, DPU95_DISP};
+static const unsigned long dpu952_l3_ofss[] = {0x2d0000, 0x360000};
+
+static const struct dpu95_units dpu952_dpu_l3s = {
+	.ids		= dpu952_l3_ids,
+	.types		= dpu952_l3_types,
+	.ofss		= dpu952_l3_ofss,
+	.cnt		= ARRAY_SIZE(dpu952_l3_ids),
+	.name		= DPU95_LUT3D,
+	.init		= dpu95_l3_init,
+	.hw_init	= dpu95_l3_hw_init,
+};
+
 /* Layer Blend */
 static const unsigned int dpu952_lb_ids[] = {1, 2, 3, 4, 5};
 static const enum dpu95_unit_type dpu952_lb_types[] = {
@@ -263,6 +278,7 @@ static const struct dpu95_units *dpu952_all_units[] = {
 	&dpu952_dpu_fls,
 	&dpu952_dpu_fys,
 	&dpu952_dpu_hss,
+	&dpu952_dpu_l3s,
 	&dpu952_dpu_lbs,
 	&dpu952_dpu_ld,
 	&dpu952_dpu_vss,

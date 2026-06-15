@@ -226,6 +226,42 @@ static void dpu95_crtc_mode_set_nofb(struct drm_crtc *crtc)
 		dpu95_ld_mode_set(dpu_crtc->ld, adj);
 }
 
+static int dpu95_crtc_atomic_check_gamma(struct drm_crtc *crtc,
+					 struct drm_crtc_state *crtc_state,
+					 struct drm_atomic_state *state)
+{
+	size_t lut_size;
+	int ret;
+
+	if (!crtc_state->color_mgmt_changed || !crtc_state->gamma_lut)
+		return 0;
+
+	/*
+	 * Because there is no shadow for LUT memory according to spec, we need
+	 * a full mode set to make the new LUT take effect.
+	 */
+	if (!crtc_state->mode_changed) {
+		/*
+		 * If mode_changed is set by us,
+		 * call drm_atomic_helper_check_modeset() as Kerneldoc requires.
+		 */
+		crtc_state->mode_changed = true;
+
+		ret = drm_atomic_helper_check_modeset(crtc->dev, state);
+		if (ret)
+			return ret;
+	}
+
+	if (crtc_state->gamma_lut->length % sizeof(struct drm_color_lut))
+		return -EINVAL;
+
+	lut_size = crtc_state->gamma_lut->length / sizeof(struct drm_color_lut);
+	if (lut_size != DPU95_RGB_TO_RGB_LUT_SIZE)
+		return -EINVAL;
+
+	return 0;
+}
+
 static int dpu95_crtc_atomic_check(struct drm_crtc *crtc,
 				   struct drm_atomic_state *state)
 {
@@ -233,6 +269,13 @@ static int dpu95_crtc_atomic_check(struct drm_crtc *crtc,
 	int ret;
 
 	crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+
+	ret = dpu95_crtc_atomic_check_gamma(crtc, crtc_state, state);
+	if (ret) {
+		dpu95_crtc_dbg(crtc, "%s: failed to check gamma: %d\n",
+			       __func__, ret);
+		return ret;
+	}
 
 	/* force a mode set if the CRTC is changed to active */
 	if (crtc_state->active_changed && crtc_state->active) {
@@ -351,6 +394,18 @@ static void dpu95_crtc_set_ctm(struct drm_crtc_state *crtc_state)
 	}
 }
 
+static void dpu95_crtc_set_gamma_lut(struct drm_crtc_state *crtc_state)
+{
+	struct dpu95_crtc *dpu_crtc = to_dpu95_crtc(crtc_state->crtc);
+
+	if (crtc_state->gamma_lut) {
+		dpu95_l3_set_rgb_to_rgb_lut(dpu_crtc->l3, crtc_state->gamma_lut);
+		dpu95_l3_mode(dpu_crtc->l3, L3_MODE_RGB_TO_RGB);
+	} else {
+		dpu95_l3_mode(dpu_crtc->l3, L3_MODE_NEUTRAL);
+	}
+}
+
 static void dpu95_crtc_atomic_flush(struct drm_crtc *crtc,
 				    struct drm_atomic_state *state)
 {
@@ -439,6 +494,7 @@ static void dpu95_crtc_atomic_enable(struct drm_crtc *crtc,
 	dpu95_ed_pec_sync_trigger(dpu_crtc->ed_cont);
 	dpu95_db_shdtokgen(dpu_crtc->db);
 	dpu95_crtc_set_ctm(new_crtc_state);
+	dpu95_crtc_set_gamma_lut(new_crtc_state);
 	dpu95_fg_shdtokgen(dpu_crtc->fg);
 	dpu95_fg_enable(dpu_crtc->fg);
 
@@ -556,6 +612,7 @@ static int dpu95_crtc_get_resources(struct dpu95_crtc *dpu_crtc)
 		{(void *)&dpu_crtc->dt,		(void *)dpu95_dt_get},
 		{(void *)&dpu_crtc->ld,		(void *)dpu95_ld_get},
 		{(void *)&dpu_crtc->cm,		(void *)dpu95_cm_get},
+		{(void *)&dpu_crtc->l3,		(void *)dpu95_l3_get},
 	};
 	int i, ret;
 
@@ -700,7 +757,7 @@ int dpu95_crtc_init(struct dpu95_drm_device *dpu_drm,
 
 	dpu_drm->crtc_mask |= drm_crtc_mask(crtc);
 
-	drm_crtc_enable_color_mgmt(crtc, 0, true, 0);
+	drm_crtc_enable_color_mgmt(crtc, 0, true, DPU95_RGB_TO_RGB_LUT_SIZE);
 
 	ret = dpu95_crtc_pm_runtime_resume_and_get(dpu_crtc);
 	if (ret < 0)

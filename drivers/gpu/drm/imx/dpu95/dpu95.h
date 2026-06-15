@@ -68,6 +68,9 @@
 #define SCALE_MODE(n)			((n) << 4)
 #define CTRL_MODE_MASK			BIT(0)
 
+/* LUT3D */
+#define DPU95_RGB_TO_RGB_LUT_SIZE		1024
+
 #define DPU95_FRAMEGEN_MAX_FRAME_INDEX		0x3ffff
 #define DPU95_FRAMEGEN_MAX_CLOCK		350000	/* in KHz */
 
@@ -103,6 +106,7 @@ enum dpu95_unit_name {
 	DPU95_HSCALER,
 	DPU95_LAYERBLEND,
 	DPU95_LOCALDIMMING,
+	DPU95_LUT3D,
 	DPU95_VSCALER,
 };
 
@@ -218,6 +222,28 @@ enum dpu95_fg_dm {
 	FG_DM_TEST,
 };
 
+enum dpu95_l3_mode {
+	/* input data is bypassed */
+	L3_MODE_NEUTRAL,
+	/* LUT operates in 3D mode */
+	L3_MODE_LUT3D,
+	/*
+	 * Each RGB input is used as individual index into the respective LUT.
+	 * Alpha channel is bypassed to output.
+	 */
+	L3_MODE_RGB_TO_RGB,
+	/*
+	 * Red input is used as common index for any RGB LUT.
+	 * Alpha channel is bypassed to output.
+	 */
+	L3_MODE_R_TO_RGB,
+	/*
+	 * Red input is used as common index for any RGB LUT.
+	 * The result is remapped and upconverted to RGBA.
+	 */
+	L3_MODE_R_TO_RGBA,
+};
+
 enum dpu95_lb_mode {
 	LB_NEUTRAL,	/* Output is same as primary input. */
 	LB_BLEND,
@@ -296,6 +322,7 @@ struct dpu95_soc {
 	struct dpu95_fetchunit		**fl;
 	struct dpu95_fetchunit		**fy;
 	struct dpu95_hscaler		*hs[2];
+	struct dpu95_lut3d		*l3[2];
 	struct dpu95_layerblend		**lb;
 	struct dpu95_localdimming       *ld;
 	struct dpu95_vscaler		*vs[2];
@@ -360,6 +387,9 @@ struct dpu95_data {
 	u8 plane_association;
 	u8 reg_polarityctrl;
 	bool vsbp_quirk;
+
+	/* disable DITH_EN bit to output 10bit */
+	bool lut3d_dith_en_disable_10bit;
 
 	u32 cmdseq_interrupt_clear0;
 };
@@ -526,6 +556,17 @@ void dpu95_hs_hw_init(struct dpu95_soc *dpu, unsigned int index);
 int dpu95_hs_init(struct dpu95_soc *dpu, unsigned int index,
 		  unsigned int id, enum dpu95_unit_type type,
 		  unsigned long pec_base, unsigned long base);
+
+/* LUT3D Unit */
+struct dpu95_lut3d;
+void dpu95_l3_mode(struct dpu95_lut3d *l3, enum dpu95_l3_mode m);
+void dpu95_l3_set_rgb_to_rgb_lut(struct dpu95_lut3d *l3,
+				 struct drm_property_blob *lut_blob);
+struct dpu95_lut3d *dpu95_l3_get(struct dpu95_soc *dpu, unsigned int id);
+void dpu95_l3_hw_init(struct dpu95_soc *dpu, unsigned int index);
+int dpu95_l3_init(struct dpu95_soc *dpu, unsigned int index,
+		  unsigned int id, enum dpu95_unit_type type,
+		  unsigned long unused, unsigned long base);
 
 /* Layer Blend Unit */
 struct dpu95_layerblend;

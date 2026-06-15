@@ -189,6 +189,21 @@ static const struct dpu95_units dpu95_dpu_hss = {
 	.hw_init	= dpu95_hs_hw_init,
 };
 
+/* LUT3D */
+static const unsigned int dpu95_l3_ids[] = {0, 1};
+static const enum dpu95_unit_type dpu95_l3_types[] = {DPU95_DISP, DPU95_DISP};
+static const unsigned long dpu95_l3_ofss[] = {0x300000, 0x350000};
+
+static const struct dpu95_units dpu95_dpu_l3s = {
+	.ids		= dpu95_l3_ids,
+	.types		= dpu95_l3_types,
+	.ofss		= dpu95_l3_ofss,
+	.cnt		= ARRAY_SIZE(dpu95_l3_ids),
+	.name		= DPU95_LUT3D,
+	.init		= dpu95_l3_init,
+	.hw_init	= dpu95_l3_hw_init,
+};
+
 /* Layer Blend */
 static const unsigned int dpu95_lb_ids[] = {1, 2, 3, 4, 5, 6};
 static const enum dpu95_unit_type dpu95_lb_types[] = {
@@ -237,6 +252,7 @@ static const struct dpu95_units *dpu95_all_units[] = {
 	&dpu95_dpu_fls,
 	&dpu95_dpu_fys,
 	&dpu95_dpu_hss,
+	&dpu95_dpu_l3s,
 	&dpu95_dpu_lbs,
 	&dpu95_dpu_vss,
 };
@@ -643,6 +659,7 @@ static const struct dpu95_data dpu95_data = {
 	.plane_association = 0x20,
 	.reg_polarityctrl = 0x08,
 	.vsbp_quirk = true,
+	.lut3d_dith_en_disable_10bit = true,
 
 	.cmdseq_interrupt_clear0 = 0x11020,
 };
