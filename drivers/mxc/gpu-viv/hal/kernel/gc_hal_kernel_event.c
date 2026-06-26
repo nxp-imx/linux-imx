@@ -2123,14 +2123,14 @@ gckEVENT_FreeProcess(IN gckEVENT Event, IN gctUINT32 ProcessID)
     /* Verify the arguments. */
     gcmkVERIFY_OBJECT(Event, gcvOBJ_EVENT);
 
+    /* Grab the event queue mutex. */
+    gcmkONERROR(gckOS_AcquireMutex(Event->os, Event->eventQueueMutex,
+                                   gcvINFINITE));
+    acquired = gcvTRUE;
+
     /* Walk through all queues. */
     for (i = 0; i < Event->totalQueueCount; ++i) {
         if (Event->queues[i].head != gcvNULL) {
-            /* Grab the event queue mutex. */
-            gcmkONERROR(gckOS_AcquireMutex(Event->os, Event->eventQueueMutex,
-                                           gcvINFINITE));
-            acquired = gcvTRUE;
-
             /* Grab the mutex head. */
             record                = Event->queues[i].head;
             Event->queues[i].head = gcvNULL;
@@ -2160,10 +2160,6 @@ gckEVENT_FreeProcess(IN gckEVENT Event, IN gctUINT32 ProcessID)
                 record       = next;
             }
 
-            /* Release the mutex queue. */
-            gcmkONERROR(gckOS_ReleaseMutex(Event->os, Event->eventQueueMutex));
-            acquired = gcvFALSE;
-
             /* Loop through the entire list of events. */
             for (record = deleteHead; record != gcvNULL; record = next) {
                 /* Get the next event record. */
@@ -2174,6 +2170,10 @@ gckEVENT_FreeProcess(IN gckEVENT Event, IN gctUINT32 ProcessID)
             }
         }
     }
+
+    /* Release the mutex queue. */
+    gcmkONERROR(gckOS_ReleaseMutex(Event->os, Event->eventQueueMutex));
+    acquired = gcvFALSE;
 
     gcmkONERROR(_TryToIdleGPU(Event));
 
