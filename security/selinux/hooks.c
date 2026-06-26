@@ -3828,72 +3828,15 @@ static int selinux_file_alloc_security(struct file *file)
 	return 0;
 }
 
-static inline u32 selinux_file_user_sid(const struct file *file)
-{
-	if (unlikely(file->f_mode & FMODE_BACKING))
-		return selinux_backing_file(file)->uf_sid;
-	return selinux_file(file)->sid;
-}
-
 static int selinux_backing_file_alloc(struct file *backing_file,
 				      const struct file *user_file)
 {
 	struct backing_file_security_struct *bfsec;
-	const struct backing_file_security_struct *ubfsec;
-	struct backing_file_security_layer *layer;
-	u32 i;
 
 	bfsec = selinux_backing_file(backing_file);
-	bfsec->uf_sid = selinux_file_user_sid(user_file);
-	if (!(user_file->f_mode & FMODE_BACKING))
-		return 0;
-
-	ubfsec = selinux_backing_file(user_file);
-	/* a wrapped count would make kmalloc_array() return ZERO_SIZE_PTR */
-	if (unlikely(ubfsec->layer_count == U32_MAX))
-		return -EOVERFLOW;
-
-	/*
-	 * The final VMA only retains the lowest backing file, so record the
-	 * whole chain here rather than in the mmap hook, where concurrent
-	 * mappings would have to be serialized.  Size it dynamically: erofs
-	 * inode sharing adds a backing file without bumping s_stack_depth.
-	 */
-	bfsec->layers = kmalloc_array(ubfsec->layer_count + 1,
-				      sizeof(*bfsec->layers), GFP_KERNEL);
-	if (!bfsec->layers)
-		return -ENOMEM;
-
-	for (i = 0; i < ubfsec->layer_count; i++) {
-		layer = &bfsec->layers[i];
-		*layer = ubfsec->layers[i];
-		path_get(&layer->path);
-	}
-
-	/* f_path, not file_user_path(): this layer, not the top-level file */
-	layer = &bfsec->layers[i];
-	layer->path = user_file->f_path;
-	layer->mounter_sid = cred_sid(user_file->f_cred);
-	layer->fd_sid = selinux_file(user_file)->sid;
-	path_get(&layer->path);
-	bfsec->layer_count = ubfsec->layer_count + 1;
+	bfsec->uf_sid = selinux_file(user_file)->sid;
 
 	return 0;
-}
-
-static void selinux_backing_file_free(struct file *backing_file)
-{
-	struct backing_file_security_struct *bfsec;
-
-	/* security_backing_file_free() may be called twice after an error */
-	if (!backing_file_security(backing_file))
-		return;
-
-	bfsec = selinux_backing_file(backing_file);
-	while (bfsec->layer_count)
-		path_put(&bfsec->layers[--bfsec->layer_count].path);
-	kfree(bfsec->layers);
-	bfsec->layers = NULL;
 }
 
 /*
@@ -4013,46 +3956,32 @@ static int selinux_file_ioctl_compat(struct file *file, unsigned int cmd,
 
 static int default_noexec __ro_after_init;
 
-static u32 file_map_prot_to_av(unsigned long prot, bool shared)
+static int __file_map_prot_check(const struct cred *cred,
+				 const struct file *file, unsigned long prot,
+				 bool shared, bool bf_user_file)
 {
-	u32 av = FILE__READ;
+	struct inode *inode = NULL;
+	bool prot_exec = prot & PROT_EXEC;
+	bool prot_write = prot & PROT_WRITE;
 
-	if (shared && (prot & PROT_WRITE))
-		av |= FILE__WRITE;
-	if (prot & PROT_EXEC)
-		av |= FILE__EXECUTE;
+	if (file) {
+		if (bf_user_file)
+			inode = d_inode(backing_file_user_path(file)->dentry);
+		else
+			inode = file_inode(file);
+	}
 
-	return av;
-}
+	if (default_noexec && prot_exec &&
+	    (!file || IS_PRIVATE(inode) || (!shared && prot_write))) {
+		int rc;
+		u32 sid = cred_sid(cred);
 
-static int backing_mounters_has_perm(const struct file *file, u32 av)
-{
-	const struct backing_file_security_struct *bfsec;
-	const struct backing_file_security_layer *layer;
-	struct common_audit_data ad;
-	struct inode *inode;
-	u32 i;
-	int rc;
-
-	if (WARN_ON_ONCE(!(file->f_mode & FMODE_BACKING)))
-		return -EIO;
-
-	bfsec = selinux_backing_file(file);
-	for (i = 0; i < bfsec->layer_count; i++) {
-		layer = &bfsec->layers[i];
-		inode = d_inode(layer->path.dentry);
-
-		ad.type = LSM_AUDIT_DATA_PATH;
-		ad.u.path = layer->path;
-
-		if (layer->mounter_sid != layer->fd_sid) {
-			rc = avc_has_perm(layer->mounter_sid, layer->fd_sid,
-					  SECCLASS_FD, FD__USE, &ad);
-			if (rc)
-				return rc;
-		}
-
-		rc = inode_sid_has_perm(layer->mounter_sid, inode, av, &ad);
+		/*
+		 * We are making executable an anonymous mapping or a private
+		 * file mapping that will also be writable.
+		 */
+		rc = avc_has_perm(sid, sid, SECCLASS_PROCESS, PROCESS__EXECMEM,
+				  NULL);
 		if (rc)
 			return rc;
 	}
@@ -4069,44 +3998,24 @@ static int __file_map_prot_check(const struct file *file, unsigned long prot,
 	bool prot_write = prot & PROT_WRITE;
 
 	if (file) {
-		if (bf_user_file)
-			inode = d_inode(backing_file_user_path(file)->dentry);
-		else
-			inode = file_inode(file);
-	}
+		/* "read" always possible, "write" only if shared */
+		u32 av = FILE__READ;
+		if (shared && prot_write)
+			av |= FILE__WRITE;
+		if (prot_exec)
+			av |= FILE__EXECUTE;
 
-	if (!mounter_check && default_noexec && prot_exec &&
-	    (!file || IS_PRIVATE(inode) || (!shared && prot_write))) {
-		int rc;
-		u32 sid = current_sid();
-
-		/*
-		 * We are making executable an anonymous mapping or a private
-		 * file mapping that will also be writable.
-		 */
-		rc = avc_has_perm(sid, sid, SECCLASS_PROCESS, PROCESS__EXECMEM,
-				  NULL);
-		if (rc)
-			return rc;
-	}
-
-	if (file) {
-		const struct cred *cred = mounter_check ?
-				file->f_cred : current_cred();
-
-		return __file_has_perm(cred, file,
-				       file_map_prot_to_av(prot, shared),
-				       bf_user_file);
+		return __file_has_perm(cred, file, av, bf_user_file);
 	}
 
 	return 0;
 }
 
-static inline int file_map_prot_check(const struct file *file,
-				      unsigned long prot, bool shared,
-				      bool mounter_check)
+static inline int file_map_prot_check(const struct cred *cred,
+				      const struct file *file,
+				      unsigned long prot, bool shared)
 {
-	return __file_map_prot_check(file, prot, shared, mounter_check, false);
+	return __file_map_prot_check(cred, file, prot, shared, false);
 }
 
 static int selinux_mmap_addr(unsigned long addr)
@@ -4122,14 +4031,12 @@ static int selinux_mmap_addr(unsigned long addr)
 	return rc;
 }
 
-static int selinux_mmap_file_common(struct file *file, unsigned long prot,
-				    bool shared, bool mounter_check)
+static int selinux_mmap_file_common(const struct cred *cred, struct file *file,
+				    unsigned long prot, bool shared)
 {
 	if (file) {
 		int rc;
 		struct common_audit_data ad;
-		const struct cred *cred = mounter_check ?
-				file->f_cred : current_cred();
 
 		ad.type = LSM_AUDIT_DATA_FILE;
 		ad.u.file = file;
@@ -4138,16 +4045,15 @@ static int selinux_mmap_file_common(struct file *file, unsigned long prot,
 			return rc;
 	}
 
-	return file_map_prot_check(file, prot, shared, mounter_check);
+	return file_map_prot_check(cred, file, prot, shared);
 }
 
 static int selinux_mmap_file(struct file *file,
 			     unsigned long reqprot __always_unused,
 			     unsigned long prot, unsigned long flags)
 {
-	return selinux_mmap_file_common(file, prot,
-					(flags & MAP_TYPE) == MAP_SHARED,
-					false);
+	return selinux_mmap_file_common(current_cred(), file, prot,
+					(flags & MAP_TYPE) == MAP_SHARED);
 }
 
 /**
@@ -4179,9 +4085,8 @@ static int selinux_mmap_backing_file(struct vm_area_struct *vma,
 	if (vma->vm_flags & VM_EXEC)
 		prot |= PROT_EXEC;
 
-	return selinux_mmap_file_common(backing_file, prot,
-					vma->vm_flags & VM_SHARED,
-					true);
+	return selinux_mmap_file_common(backing_file->f_cred, backing_file,
+					prot, vma->vm_flags & VM_SHARED);
 }
 
 static int selinux_file_mprotect(struct vm_area_struct *vma,
@@ -4191,7 +4096,6 @@ static int selinux_file_mprotect(struct vm_area_struct *vma,
 	int rc;
 	const struct cred *cred = current_cred();
 	u32 sid = cred_sid(cred);
-	u32 av;
 	const struct file *file = vma->vm_file;
 	bool backing_file;
 	bool shared = vma->vm_flags & VM_SHARED;
@@ -4235,10 +4139,6 @@ static int selinux_file_mprotect(struct vm_area_struct *vma,
 			if (rc)
 				return rc;
 			if (backing_file) {
-				rc = backing_mounters_has_perm(file,
-							       FILE__EXECMOD);
-				if (rc)
-					return rc;
 				rc = file_has_perm(file->f_cred, file,
 						   FILE__EXECMOD);
 				if (rc)
@@ -4247,15 +4147,11 @@ static int selinux_file_mprotect(struct vm_area_struct *vma,
 		}
 	}
 
-	rc = __file_map_prot_check(file, prot, shared, false, backing_file);
+	rc = __file_map_prot_check(cred, file, prot, shared, backing_file);
 	if (rc)
 		return rc;
 	if (backing_file) {
-		av = file_map_prot_to_av(prot, shared);
-		rc = backing_mounters_has_perm(file, av);
-		if (rc)
-			return rc;
-		rc = file_map_prot_check(file, prot, shared, true);
+		rc = file_map_prot_check(file->f_cred, file, prot, shared);
 		if (rc)
 			return rc;
 	}
@@ -7615,7 +7511,6 @@ static struct security_hook_list selinux_hooks[] __ro_after_init = {
 	LSM_HOOK_INIT(file_permission, selinux_file_permission),
 	LSM_HOOK_INIT(file_alloc_security, selinux_file_alloc_security),
 	LSM_HOOK_INIT(backing_file_alloc, selinux_backing_file_alloc),
-	LSM_HOOK_INIT(backing_file_free, selinux_backing_file_free),
 	LSM_HOOK_INIT(file_ioctl, selinux_file_ioctl),
 	LSM_HOOK_INIT(file_ioctl_compat, selinux_file_ioctl_compat),
 	LSM_HOOK_INIT(mmap_file, selinux_mmap_file),
