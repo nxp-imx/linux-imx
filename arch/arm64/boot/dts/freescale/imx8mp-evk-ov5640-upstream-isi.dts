@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright 2026 NXP
+ */
+
+/dts-v1/;
+
+#include "imx8mp-evk-common.dtsi"
+
+&dewarp {
+	status = "disabled";
+};
+
+&i2c2 {
+	camera@3c {
+		compatible = "ovti,ov5640";
+		reg = <0x3c>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_csi0_pwn>, <&pinctrl_csi0_rst>, <&pinctrl_csi_mclk>;
+		clocks = <&clk IMX8MP_CLK_IPP_DO_CLKO2>;
+		clock-names = "xclk";
+		assigned-clocks = <&clk IMX8MP_CLK_IPP_DO_CLKO2>;
+		assigned-clock-parents = <&clk IMX8MP_CLK_24M>;
+		assigned-clock-rates = <24000000>;
+		powerdown-gpios = <&gpio2 11 GPIO_ACTIVE_HIGH>;
+		status = "okay";
+
+		port {
+			camera_ep: endpoint {
+				remote-endpoint = <&mipi_csi_0_in>;
+				data-lanes = <1 2>;
+			};
+		};
+	};
+};
+
+&i2c3 {
+	/delete-node/ ov5640_mipi@3c;
+};
+
+&isi_0 {
+	status = "okay";
+};
+
+&isp_0 {
+	status = "disabled";
+};
+
+&mipi_csi_0 {
+	status = "okay";
+	ports {
+		port@0 {
+			mipi_csi_0_in: endpoint {
+				remote-endpoint = <&camera_ep>;
+				data-lanes = <1 2>;
+			};
+		};
+	};
+};
