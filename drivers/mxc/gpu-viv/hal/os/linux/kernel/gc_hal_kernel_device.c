@@ -366,7 +366,7 @@ gc_load_show(void *m, void *data)
         }
     }
 
-    gckOS_Delay(gcvNULL, 100);
+    gckOS_Delay(gcvNULL, 1);
 
     for (i = 0; i <= gcvCORE_3D_MAX; i++) {
         if (device->kernels[i]) {
@@ -412,7 +412,7 @@ gc_load_show(void *m, void *data)
                     goto OnError;
                 }
                 else
-                    load[i] = (hi_total_cycle_count[i] - hi_total_idle_cycle_count[i]) * 100 / hi_total_cycle_count[i];
+                    load[i] = div_u64((gctUINT64)(hi_total_cycle_count[i] - hi_total_idle_cycle_count[i]) * 100, hi_total_cycle_count[i]);
 
                 len += fs_printf(ptr, "core      : %d\n", i);
                 len += fs_printf(ptr + len, "load      : %d%%\n", load[i]);
