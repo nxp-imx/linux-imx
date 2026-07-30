@@ -5116,6 +5116,48 @@ OnError:
  *************************** List Helper ***************************************
  *******************************************************************************/
 
+#define LIST_NODE_POISON1 ((gctPOINTER)0x100)
+#define LIST_NODE_POISON2 ((gctPOINTER)0x122)
+
+static gctBOOL
+__ListNode_Poison(gcsLISTHEAD_PTR Node)
+{
+    gcsLISTHEAD_PTR prev = Node->prev;
+    gcsLISTHEAD_PTR next = Node->next;
+
+    if (prev == LIST_NODE_POISON1 || next == LIST_NODE_POISON2)
+        return gcvTRUE;
+
+    return gcvFALSE;
+}
+
+static gctBOOL
+_ListAdd_Valid(gcsLISTHEAD_PTR New, gcsLISTHEAD_PTR Prev, gcsLISTHEAD_PTR Next)
+{
+    if (__ListNode_Poison(New) || __ListNode_Poison(Prev) || __ListNode_Poison(Next))
+        return gcvFALSE;
+
+    if (Next->prev == Prev && Prev->next == Next && New != Prev && New != Next)
+        return gcvTRUE;
+
+    return gcvFALSE;
+}
+
+static gctBOOL
+_ListDel_Valid(gcsLISTHEAD_PTR Node)
+{
+    gcsLISTHEAD_PTR prev = Node->prev;
+    gcsLISTHEAD_PTR next = Node->next;
+
+    if (__ListNode_Poison(Node))
+        return gcvFALSE;
+
+    if (prev->next == Node && next->prev == Node)
+        return gcvTRUE;
+
+    return gcvFALSE;
+}
+
 static void
 _ListAdd(gcsLISTHEAD_PTR New, gcsLISTHEAD_PTR Prev, gcsLISTHEAD_PTR Next)
 {
@@ -5142,19 +5184,37 @@ gcsLIST_Init(gcsLISTHEAD_PTR Node)
 void
 gcsLIST_Add(gcsLISTHEAD_PTR New, gcsLISTHEAD_PTR Head)
 {
+    if (!_ListAdd_Valid(New, Head, Head->next)) {
+        gcmkPRINT("List corrupted! new = %p, prev = %p, next = %p", New, Head, Head->next);
+        return;
+    }
+
     _ListAdd(New, Head, Head->next);
 }
 
 void
 gcsLIST_AddTail(gcsLISTHEAD_PTR New, gcsLISTHEAD_PTR Head)
 {
+    if (!_ListAdd_Valid(New, Head->prev, Head)) {
+        gcmkPRINT("List corrupted! new = %p, prev = %p, next = %p", New, Head->prev, Head);
+        return;
+    }
+
     _ListAdd(New, Head->prev, Head);
 }
 
 void
 gcsLIST_Del(gcsLISTHEAD_PTR Node)
 {
+    if (!_ListDel_Valid(Node)) {
+        gcmkPRINT("List corrupted! node = %p, prev = %p, next = %p", Node, Node->prev, Node->next);
+        return;
+    }
+
     _ListDel(Node->prev, Node->next);
+
+    Node->prev = LIST_NODE_POISON1;
+    Node->next = LIST_NODE_POISON2;
 }
 
 gctBOOL
