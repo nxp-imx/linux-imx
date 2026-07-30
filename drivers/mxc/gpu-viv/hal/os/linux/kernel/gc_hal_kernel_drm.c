@@ -157,6 +157,8 @@ static struct drm_gem_object *viv_gem_prime_import(struct drm_device *drm, struc
     viv_obj->node_handle = iface.u.WrapUserMemory.node;
     viv_obj->node_object = nodeObject;
 
+    gcmkONERROR(gckVIDMEM_NODE_Reference(kernel, viv_obj->node_object));
+
 OnError:
     return gem_obj;
 }
@@ -169,8 +171,12 @@ void viv_gem_free_object(struct drm_gem_object *gem_obj)
     gcsHAL_INTERFACE      iface;
     gckGALDEVICE          gal_dev   = (gckGALDEVICE)drm->dev_private;
     gckDEVICE             device;
+    gckKERNEL             kernel;
 
     device = gal_dev->devices[0];
+    kernel = device->kernels[0];
+
+    gcmkVERIFY_OK(gckVIDMEM_NODE_Dereference(kernel, viv_obj->node_object));
 
     gckOS_ZeroMemory(&iface, sizeof(iface));
     iface.command                   = gcvHAL_RELEASE_VIDEO_MEMORY;
@@ -248,6 +254,8 @@ static int viv_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_f
 
     /* drop reference from allocate - handle holds it now */
     drm_gem_object_unreference_unlocked(gem_obj);
+
+    gcmkONERROR(gckVIDMEM_NODE_Reference(kernel, viv_obj->node_object));
 
 OnError:
     return gcmIS_ERROR(status) ? -ENOTTY : 0;
