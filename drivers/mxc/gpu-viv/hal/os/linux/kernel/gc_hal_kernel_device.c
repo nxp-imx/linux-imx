@@ -306,6 +306,7 @@ gc_meminfo_show(void *m, void *data)
     return len;
 }
 
+static gctUINT delayMs    = 100;
 static int
 gc_load_show(void *m, void *data)
 {
@@ -366,7 +367,7 @@ gc_load_show(void *m, void *data)
         }
     }
 
-    gckOS_Delay(gcvNULL, 1);
+    gckOS_Delay(gcvNULL, delayMs);
 
     for (i = 0; i <= gcvCORE_3D_MAX; i++) {
         if (device->kernels[i]) {
@@ -376,6 +377,8 @@ gc_load_show(void *m, void *data)
                                                         &hi_total_idle_cycle_count[i]));
         }
     }
+
+    len += fs_printf(ptr + len, "The previous %ums HW load\n", delayMs);
 
     for (i = 0; i <= gcvCORE_3D_MAX; i++) {
         if (device->kernels[i]) {
@@ -1078,6 +1081,12 @@ gc_switch_core_count_write(const char __user *buf, size_t count, void *data)
     return ret;
 }
 #    endif
+
+static int
+gc_load_write(const char __user *buf, size_t count, void *data)
+{
+    return strtoint_from_user(buf, count, &delayMs);
+}
 #endif
 
 static int
@@ -1374,13 +1383,11 @@ gc_switch_core_count_debugfs(struct seq_file *m, void *data)
 }
 #    endif
 
-#if VIVANTE_PROFILER
 static int
 gc_load_show_debugfs(struct seq_file *m, void *data)
 {
     return gc_load_show((void *)m, data);
 }
-#    endif
 
 static gcsINFO InfoList[] = {
     { "info", gc_info_show_debugfs },
@@ -1398,9 +1405,7 @@ static gcsINFO InfoList[] = {
 #if gcdENABLE_MP_SWITCH
     { "core_count", gc_switch_core_count_debugfs, gc_switch_core_count_write },
 #    endif
-#if VIVANTE_PROFILER
-    { "load", gc_load_show_debugfs },
-#    endif
+    { "load", gc_load_show_debugfs, gc_load_write },
 };
 
 #else
@@ -1458,7 +1463,6 @@ load_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
     return gc_load_show((void *)buf, NULL);
 }
-DEVICE_ATTR_RO(load);
 
 static ssize_t
 vidmem_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -1532,6 +1536,15 @@ poweroff_timeout_store(struct device *dev, struct device_attribute *attr, const 
     return count;
 }
 DEVICE_ATTR_RW(poweroff_timeout);
+
+static ssize_t
+load_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    if (kstrtoint(buf, 0, &delayMs))
+        return gcvSTATUS_INVALID_DATA;
+    return count;
+}
+DEVICE_ATTR_RW(load);
 
 static struct attribute *Info_attrs[] = {
     &dev_attr_info.attr,
