@@ -433,6 +433,58 @@ process_bufs:
 }
 
 /**
+ * virtio_media_cmd_chain_is_valid - Reject a malformed descriptor chain before
+ * it reaches the host.
+ * @sgs: descriptor chain about to be submitted.
+ * @out_sgs: number of device-readable descriptors in @sgs.
+ * @in_sgs: number of device-writable descriptors in @sgs.
+ * @premapped: whether @sgs carry pre-mapped DMA addresses (length is then in
+ * sg_dma_len() rather than sg->length).
+ *
+ * A zero-length scatterlist entry is rejected by QEMU ("virtio: zero sized
+ * buffers are not allowed"), which errors out the device and stops servicing
+ * the commandq: every subsequent command then waits out the timeout in
+ * virtio_media_kick_command() and fails with -ETIMEDOUT.
+ *
+ * Nothing in this driver is known to build such an entry, and virtio_ring
+ * does not filter them, so this is a preventive check at the single
+ * chokepoint every guest->host command passes through: it names the
+ * offending command in a WARN_ONCE and fails that one command instead of
+ * letting the whole device go silent.
+ *
+ * Returns true if the chain is safe to submit, false (after WARN_ONCE) if any
+ * entry has zero length.
+ */
+static bool virtio_media_cmd_chain_is_valid(struct scatterlist **sgs,
+					    const size_t out_sgs,
+					    const size_t in_sgs, bool premapped)
+{
+	const struct virtio_media_cmd_header *cmd_hdr =
+		out_sgs ? sg_virt(sgs[0]) : NULL;
+	u32 cmd = cmd_hdr ? cmd_hdr->cmd : ~0u;
+	size_t total = out_sgs + in_sgs;
+	size_t i;
+
+	for (i = 0; i < total; i++) {
+		struct scatterlist *sg;
+
+		for (sg = sgs[i]; sg; sg = sg_next(sg)) {
+			unsigned int len = premapped ? sg_dma_len(sg) :
+						       sg->length;
+
+			if (len != 0)
+				continue;
+			WARN_ONCE(1,
+				  "virtio-media: zero-length sg in chain %zu (cmd=%u, out_sgs=%zu, in_sgs=%zu, premapped=%d); refusing to submit\n",
+				  i, cmd, out_sgs, in_sgs, premapped);
+			return false;
+		}
+	}
+
+	return true;
+}
+
+/**
  * virtio_media_kick_command - send a command to the commandq.
  * @vv: virtio-media device in use.
  * @sgs: descriptor chain to send.
@@ -464,6 +516,9 @@ static int virtio_media_kick_command(struct virtio_media *vv,
 	WRITE_ONCE(vv->cmd_abandoned, false);
 	/* Publish the reset @done=false before the buffer is made visible. */
 	smp_store_release(&cb_param->done, false);
+
+	if (!virtio_media_cmd_chain_is_valid(sgs, out_sgs, in_sgs, premapped))
+		return -EIO;
 
 	if (premapped)
 		ret = virtqueue_add_sgs_premapped(vv->commandq, sgs, out_sgs,
