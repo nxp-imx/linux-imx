@@ -119,7 +119,7 @@ static int virtio_media_xen_map_create(struct virtio_media *vv,
 				       const u32 *refs, u32 num_refs, bool rw)
 {
 	struct virtio_media_xen_map *xm;
-	u32 i;
+	u32 i, nr_failed = 0;
 	int ret;
 
 	xm = kzalloc(sizeof(*xm), GFP_KERNEL);
@@ -170,7 +170,7 @@ static int virtio_media_xen_map_create(struct virtio_media *vv,
 		gnttab_set_unmap_op(&xm->unmap_ops[i],
 				    (unsigned long)pfn_to_kaddr(pfn),
 				    GNTMAP_host_map | (rw ? 0 : GNTMAP_readonly),
-				    0 /* handle - filled after map */);
+				    INVALID_GRANT_HANDLE /* filled after map */);
 	}
 
 	ret = gnttab_map_refs(xm->map_ops, NULL, xm->pages, num_refs);
@@ -179,22 +179,42 @@ static int virtio_media_xen_map_create(struct virtio_media *vv,
 		goto err_free_unmap_ops;
 	}
 
+	/*
+	 * Inspect every op (gnttab_map_refs() reports success per op): backfill
+	 * each OK handle, leave failed ops at INVALID_GRANT_HANDLE, unmap all on
+	 * any failure. Mirrors gntdev_map_grant_pages().
+	 */
+	ret = 0;
 	for (i = 0; i < num_refs; i++) {
 		if (xm->map_ops[i].status != GNTST_okay) {
-			v4l2_err(&vv->v4l2_dev,
-				 "grant map op %d failed: status %d\n", i,
-				 xm->map_ops[i].status);
+			/*
+			 * A batch failure can span thousands of ops; log only
+			 * the first so a full-failure map (the case this guards
+			 * against) does not flood the console, then summarise.
+			 */
+			if (!ret)
+				v4l2_err(&vv->v4l2_dev,
+					 "grant map op %d failed: status %d\n",
+					 i, xm->map_ops[i].status);
+			nr_failed++;
 			ret = -ENOMEM;
-			goto err_unmap_refs;
+			continue;
 		}
 		xm->unmap_ops[i].handle = xm->map_ops[i].handle;
+	}
+	if (ret) {
+		v4l2_err(&vv->v4l2_dev, "%u/%u grant map ops failed\n",
+			 nr_failed, num_refs);
+		goto err_unmap_refs;
 	}
 
 	map->priv = xm;
 	return 0;
 
 err_unmap_refs:
-	gnttab_unmap_refs(xm->unmap_ops, NULL, xm->pages, num_refs);
+	if (gnttab_unmap_refs(xm->unmap_ops, NULL, xm->pages, num_refs))
+		v4l2_err(&vv->v4l2_dev,
+			 "gnttab_unmap_refs failed during error cleanup\n");
 err_free_unmap_ops:
 	kfree(xm->unmap_ops);
 err_free_map_ops:
