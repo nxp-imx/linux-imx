@@ -316397,6 +316397,44 @@ enumeration {
   }
 }
 enumeration {
+  id: 0x168da7aa
+  name: "gcma_stat_type"
+  definition {
+    underlying_type_id: 0x4585663f
+    enumerator {
+      name: "ALLOCATED_PAGE"
+    }
+    enumerator {
+      name: "STORED_PAGE"
+      value: 1
+    }
+    enumerator {
+      name: "LOADED_PAGE"
+      value: 2
+    }
+    enumerator {
+      name: "EVICTED_PAGE"
+      value: 3
+    }
+    enumerator {
+      name: "CACHED_PAGE"
+      value: 4
+    }
+    enumerator {
+      name: "DISCARDED_PAGE"
+      value: 5
+    }
+    enumerator {
+      name: "TOTAL_PAGE"
+      value: 6
+    }
+    enumerator {
+      name: "NUM_OF_GCMA_STAT"
+      value: 7
+    }
+  }
+}
+enumeration {
   id: 0x4ce7a682
   name: "geni_se_protocol_type"
   definition {
@@ -340461,6 +340499,13 @@ function {
   parameter_id: 0x18bd6530
 }
 function {
+  id: 0x1cb4b497
+  return_type_id: 0x48b5725f
+  parameter_id: 0x33756485
+  parameter_id: 0x33756485
+  parameter_id: 0xf1a6dfed
+}
+function {
   id: 0x1cb4b808
   return_type_id: 0x48b5725f
   parameter_id: 0x3399c453
@@ -346609,6 +346654,11 @@ function {
   parameter_id: 0x6720d32f
 }
 function {
+  id: 0x5278baa1
+  return_type_id: 0x92233392
+  parameter_id: 0x168da7aa
+}
+function {
   id: 0x52a86eb1
   return_type_id: 0x18bd6530
   parameter_id: 0x1340339a
@@ -351982,6 +352032,13 @@ function {
   id: 0x90dc3d3e
   return_type_id: 0x6720d32f
   parameter_id: 0x35737846
+}
+function {
+  id: 0x90dcfc2f
+  return_type_id: 0x6720d32f
+  parameter_id: 0x3e10b518
+  parameter_id: 0xbdd18903
+  parameter_id: 0xbdd18903
 }
 function {
   id: 0x90ddcdd6
@@ -425160,6 +425217,33 @@ elf_symbol {
   full_name: "gcd"
 }
 elf_symbol {
+  id: 0xd338db76
+  name: "gcma_alloc_range"
+  is_defined: true
+  symbol_type: FUNCTION
+  crc: 0x36cba9ff
+  type_id: 0x1cb4b497
+  full_name: "gcma_alloc_range"
+}
+elf_symbol {
+  id: 0x2e290469
+  name: "gcma_free_range"
+  is_defined: true
+  symbol_type: FUNCTION
+  crc: 0x62f7fa53
+  type_id: 0x1c88dd20
+  full_name: "gcma_free_range"
+}
+elf_symbol {
+  id: 0xc60a070d
+  name: "gcma_stat_get"
+  is_defined: true
+  symbol_type: FUNCTION
+  crc: 0x3ee65e01
+  type_id: 0x5278baa1
+  full_name: "gcma_stat_get"
+}
+elf_symbol {
   id: 0xc3be8e53
   name: "gen_pool_add_owner"
   is_defined: true
@@ -448252,6 +448336,15 @@ elf_symbol {
   crc: 0xd4d0f49b
   type_id: 0x9355441f
   full_name: "register_ftrace_export"
+}
+elf_symbol {
+  id: 0xd69e4aa9
+  name: "register_gcma_area"
+  is_defined: true
+  symbol_type: FUNCTION
+  crc: 0xea848014
+  type_id: 0x90dcfc2f
+  full_name: "register_gcma_area"
 }
 elf_symbol {
   id: 0x2c5e821c
@@ -474734,6 +474827,9 @@ interface {
   symbol_id: 0xd274bd53
   symbol_id: 0x8005396c
   symbol_id: 0x4e154d27
+  symbol_id: 0xd338db76
+  symbol_id: 0x2e290469
+  symbol_id: 0xc60a070d
   symbol_id: 0xc3be8e53
   symbol_id: 0xc0d67a7b
   symbol_id: 0x838e302b
@@ -477295,6 +477391,7 @@ interface {
   symbol_id: 0x0695a248
   symbol_id: 0x8618d211
   symbol_id: 0x7165409e
+  symbol_id: 0xd69e4aa9
   symbol_id: 0x2c5e821c
   symbol_id: 0xa36bcd31
   symbol_id: 0x5d077441
