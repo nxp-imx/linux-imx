@@ -22,6 +22,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/vmalloc.h>
 #include <linux/debugfs.h>
+#include <linux/mutex.h>
 #include <linux/hantrodec.h>
 #include <linux/scatterlist.h>
 #include "dwl_defs.h"
@@ -177,7 +178,7 @@ struct hantro_dec_interface {
 	unsigned long idle_core_ids_bitmap;
 	u32 max_clk_rate;
 
-	atomic_t ref_cnt;
+	u32 ref_cnt;
 	spinlock_t lock;  /* lock for interface */
 
 	u32 num_active_cores;
@@ -225,6 +226,10 @@ static bool check_secure_regs(u32 target, int id)
 	}
 	return false;
 }
+
+/* Guards the single shared interface below across probe/remove. */
+static DEFINE_MUTEX(hantro_dec_iface_lock);
+static struct hantro_dec_interface *hantro_dec_iface;
 
 static const char *hantro_dec_get_fmt_name(u32 format)
 {
@@ -1115,7 +1120,6 @@ static struct hantro_dec_interface *hantro_dec_create_interface(void)
 	if (!iface)
 		return NULL;
 
-	atomic_set(&iface->ref_cnt, 0);
 	ret = alloc_chrdev_region(&iface->devt, 0, 1, HANTRO_DEC_NAME);
 	if (ret < 0) {
 		pr_err("Unable to alloc hantro decoder chrdec region\n");
@@ -1164,24 +1168,29 @@ error:
 
 static struct hantro_dec_interface *hantro_dec_get_interface(void)
 {
-	static struct hantro_dec_interface *iface;
+	guard(mutex)(&hantro_dec_iface_lock);
 
-	if (!iface) {
-		iface = hantro_dec_create_interface();
-		if (!iface)
+	if (!hantro_dec_iface) {
+		hantro_dec_iface = hantro_dec_create_interface();
+		if (!hantro_dec_iface)
 			return NULL;
 	}
 
-	atomic_inc(&iface->ref_cnt);
-	return iface;
+	hantro_dec_iface->ref_cnt++;
+	return hantro_dec_iface;
 }
 
 static void hantro_dec_put_interface(struct hantro_dec_interface *iface)
 {
 	if (!iface)
 		return;
-	if (atomic_dec_and_test(&iface->ref_cnt))
+
+	guard(mutex)(&hantro_dec_iface_lock);
+
+	if (--iface->ref_cnt == 0) {
+		hantro_dec_iface = NULL;
 		hantro_dec_destroy_interface(iface);
+	}
 }
 
 static int hantro_dec_add_core(struct hantro_dec_interface *iface, struct hantro_dec_core *core)
