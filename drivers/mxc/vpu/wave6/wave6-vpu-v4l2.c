@@ -125,12 +125,33 @@ void wave6_vpu_set_instance_state(struct vpu_instance *inst, u32 state)
 		inst->performance.ts_first = ktime_get_raw();
 }
 
-u64 wave6_vpu_cycle_to_ns(struct vpu_device *vpu_dev, u64 cycle)
+#define WAVE6_CLK_RATE_CACHE_NS (20 * NSEC_PER_MSEC)
+
+unsigned long wave6_vpu_get_clk_rate(struct vpu_device *vpu_dev)
 {
-	if (!vpu_dev || !vpu_dev->clk_vpu || !clk_get_rate(vpu_dev->clk_vpu))
+	ktime_t now;
+
+	if (!vpu_dev || !vpu_dev->clk_vpu)
 		return 0;
 
-	return (cycle * NSEC_PER_SEC) / clk_get_rate(vpu_dev->clk_vpu);
+	now = ktime_get_raw();
+	if (!vpu_dev->clk_rate ||
+	    ktime_to_ns(now - vpu_dev->clk_rate_ts) >= WAVE6_CLK_RATE_CACHE_NS) {
+		vpu_dev->clk_rate = clk_get_rate(vpu_dev->clk_vpu);
+		vpu_dev->clk_rate_ts = now;
+	}
+
+	return vpu_dev->clk_rate;
+}
+
+u64 wave6_vpu_cycle_to_ns(struct vpu_device *vpu_dev, u64 cycle)
+{
+	unsigned long rate = wave6_vpu_get_clk_rate(vpu_dev);
+
+	if (!rate)
+		return 0;
+
+	return div_u64(cycle * NSEC_PER_SEC, rate);
 }
 
 int wave6_vpu_buf_init(struct vb2_buffer *vb)
