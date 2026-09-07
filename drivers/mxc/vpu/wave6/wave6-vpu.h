@@ -118,6 +118,7 @@ enum codec_std wave6_to_codec_std(enum vpu_instance_type type, unsigned int v4l2
 const char *wave6_vpu_instance_state_name(u32 state);
 void wave6_vpu_set_instance_state(struct vpu_instance *inst, u32 state);
 u64 wave6_vpu_cycle_to_ns(struct vpu_device *vpu_dev, u64 cycle);
+unsigned long wave6_vpu_get_clk_rate(struct vpu_device *vpu_dev);
 int wave6_vpu_wait_interrupt(struct vpu_instance *inst, unsigned int timeout);
 int  wave6_vpu_dec_register_device(struct vpu_device *dev);
 void wave6_vpu_dec_unregister_device(struct vpu_device *dev);

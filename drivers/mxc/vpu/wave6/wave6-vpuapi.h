@@ -898,6 +898,8 @@ struct vpu_device {
 	struct clk_bulk_data *clks;
 	int num_clks;
 	struct clk *clk_vpu;
+	unsigned long clk_rate;
+	ktime_t clk_rate_ts;
 	struct kfifo irq_fifo;
 	struct delayed_work task_timer;
 	struct wave6_vpu_entity entity;
