@@ -14,6 +14,7 @@
 #include <linux/reset.h>
 #include <linux/iopoll.h>
 #include <linux/of_platform.h>
+#include <linux/math64.h>
 #include "wave5-vpu.h"
 #include "wave5-regdefine.h"
 #include "wave5-vpuconfig.h"
@@ -39,6 +40,52 @@ static const struct wave5_match_data nxp_wave511_data = {
 
 static int vpu_poll_interval = 5;
 module_param(vpu_poll_interval, int, 0644);
+
+#define WAVE5_CLK_RATE_CACHE_NS (20 * NSEC_PER_MSEC)
+
+static void wave5_vpu_get_clk(struct vpu_device *vpu_dev)
+{
+	int i;
+
+	if (!vpu_dev || !vpu_dev->num_clks || vpu_dev->clk_vpu)
+		return;
+
+	for (i = 0; i < vpu_dev->num_clks; i++) {
+		if (vpu_dev->clks[i].id && !strcmp(vpu_dev->clks[i].id, "vpu")) {
+			vpu_dev->clk_vpu = vpu_dev->clks[i].clk;
+			return;
+		}
+	}
+
+	vpu_dev->clk_vpu = vpu_dev->clks[0].clk;
+}
+
+unsigned long wave5_vpu_get_clk_rate(struct vpu_device *vpu_dev)
+{
+	ktime_t now;
+
+	if (!vpu_dev || !vpu_dev->clk_vpu)
+		return 0;
+
+	now = ktime_get_raw();
+	if (!vpu_dev->clk_rate ||
+	    ktime_to_ns(now - vpu_dev->clk_rate_ts) >= WAVE5_CLK_RATE_CACHE_NS) {
+		vpu_dev->clk_rate = clk_get_rate(vpu_dev->clk_vpu);
+		vpu_dev->clk_rate_ts = now;
+	}
+
+	return vpu_dev->clk_rate;
+}
+
+u64 wave5_vpu_cycle_to_ns(struct vpu_device *vpu_dev, u64 cycle)
+{
+	unsigned long rate = wave5_vpu_get_clk_rate(vpu_dev);
+
+	if (!rate)
+		return 0;
+
+	return div_u64(cycle * NSEC_PER_SEC, rate);
+}
 
 int wave5_vpu_wait_interrupt(struct vpu_instance *inst, unsigned int timeout)
 {
@@ -472,6 +519,7 @@ static int wave5_vpu_probe(struct platform_device *pdev)
 		ret = 0;
 	}
 	dev->num_clks = ret;
+	wave5_vpu_get_clk(dev);
 
 	spin_lock_init(&dev->irq_lock);
 	ret = kfifo_alloc(&dev->irq_fifo,

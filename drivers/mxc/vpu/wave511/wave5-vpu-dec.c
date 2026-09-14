@@ -800,32 +800,6 @@ static int handle_dynamic_resolution_change(struct vpu_instance *inst, u32 seq_c
 	return 0;
 }
 
-static u64 wave5_vpu_calc_hw_time(struct vpu_instance *inst, struct dec_output_info *dec_info)
-{
-	struct clk *vpu_clk = NULL;
-	unsigned long rate;
-	int i;
-
-	if (!inst->dev->clks || !inst->dev->num_clks)
-		return 0;
-
-	for (i = 0; i < inst->dev->num_clks; i++) {
-		if (inst->dev->clks[i].id && !strcmp(inst->dev->clks[i].id, "vpu")) {
-			vpu_clk = inst->dev->clks[i].clk;
-			break;
-		}
-	}
-
-	if (!vpu_clk)
-		return 0;
-
-	rate = clk_get_rate(vpu_clk);
-	if (!rate)
-		return 0;
-
-	return (dec_info->frame_cycle * NSEC_PER_SEC) / rate;
-}
-
 static void wave5_vpu_dec_decoding_error(struct vpu_instance *inst,
 					 struct dec_output_info *info)
 {
@@ -898,7 +872,8 @@ static void wave5_vpu_dec_finish_decode(struct vpu_instance *inst)
 			dec_vpu_buf->ts_input = inst->ts_input;
 			dec_vpu_buf->ts_start = inst->ts_start;
 			dec_vpu_buf->ts_finish = ktime_get_raw();
-			dec_vpu_buf->hw_time = wave5_vpu_calc_hw_time(inst, &dec_info);
+			dec_vpu_buf->hw_time = wave5_vpu_cycle_to_ns(inst->dev,
+								     dec_info.frame_cycle);
 			if (!inst->performance.first_hw_time)
 				inst->performance.first_hw_time = dec_vpu_buf->hw_time;
 			dec_buf->vb2_buf.timestamp = inst->timestamp;
