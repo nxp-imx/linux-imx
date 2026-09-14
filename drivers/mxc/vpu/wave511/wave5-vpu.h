@@ -77,5 +77,7 @@ void wave5_vpu_dec_unregister_device(struct vpu_device *dev);
 void wave5_vpu_enable_instance(struct vpu_instance *inst);
 void wave5_vpu_disable_instance(struct vpu_instance *inst);
 u32 wave5_vpu_cq_depth(struct vpu_device *vpu_dev);
+unsigned long wave5_vpu_get_clk_rate(struct vpu_device *vpu_dev);
+u64 wave5_vpu_cycle_to_ns(struct vpu_device *vpu_dev, u64 cycle);
 
 #endif

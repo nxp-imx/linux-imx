@@ -490,6 +490,9 @@ struct vpu_device {
 	struct wave5_vpu_entity entity;
 	bool active;
 	struct clk_bulk_data *clks;
+	struct clk *clk_vpu;
+	unsigned long clk_rate;
+	ktime_t clk_rate_ts;
 	struct hrtimer hrtimer;
 	struct kthread_work work;
 	struct kthread_worker *worker;
