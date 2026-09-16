@@ -102,6 +102,7 @@
 		regulator-max-microvolt = <3300000>;
 		gpio = <&gpio2 1 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
+		regulator-always-on;
 	};
 
 	sound-amix {
