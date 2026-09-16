@@ -326,6 +326,7 @@ _IMX95_VENDOR_DLKM_MODULES = [
     "sound/soc/sof/imx/snd-sof-imx9.ko",
 
     # CAN
+    "drivers/phy/phy-can-transceiver.ko",
     "drivers/net/can/flexcan/flexcan.ko",
 
     # Ethernet PHY & ENETC

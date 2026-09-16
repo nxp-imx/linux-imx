@@ -334,6 +334,7 @@ _IMX952_VENDOR_DLKM_MODULES = [
     "sound/soc/codecs/snd-soc-cs42xx8-i2c.ko",
 
     # CAN
+    "drivers/phy/phy-can-transceiver.ko",
     "drivers/net/can/flexcan/flexcan.ko",
 
     # Ethernet PHY & ENETC
