@@ -348,13 +348,9 @@ static void coda_vpu_enc_handle_encoded_frame(struct vpu_instance *inst,
 
 	inst->ts_finish = ktime_get_raw();
 	inst->total_sw_time += (inst->ts_finish - inst->ts_start);
-	if (info->frame_cycle && inst->vpu_dev->num_clks > 0) {
-		unsigned long rate = clk_get_rate(inst->vpu_dev->clks[0].clk);
-
-		if (rate)
-			inst->total_hw_time +=
-				div64_ul((u64)info->frame_cycle * NSEC_PER_SEC, rate);
-	}
+	if (info->frame_cycle)
+		inst->total_hw_time +=
+			coda_vpu_cycle_to_ns(inst->vpu_dev, info->frame_cycle);
 	inst->processed_buf_num++;
 
 	inst->total_frame_size += info->bitstream_buf_size;
