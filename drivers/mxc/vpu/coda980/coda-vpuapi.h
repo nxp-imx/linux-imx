@@ -519,6 +519,9 @@ struct vpu_device {
 	struct kthread_worker *worker;
 	int num_clks;
 	struct clk_bulk_data *clks;
+	struct clk *clk_vpu;
+	unsigned long clk_rate; /* cached clk_vpu rate, see coda_vpu_get_clk_rate() */
+	ktime_t clk_rate_ts; /* timestamp of the cached clk_rate */
 	u32 reg_bk[64];
 	struct dentry *debugfs;
 	struct imx_mur_node *recorder;

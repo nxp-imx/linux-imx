@@ -13,13 +13,13 @@
 #include <linux/genalloc.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
+#include <linux/math64.h>
 #include "coda-vpu.h"
 #include "coda-regdefine.h"
 #include "coda-helper.h"
 #include "coda-vpu-dbg.h"
 
 #define VPU_PLATFORM_DEVICE_NAME "coda-vpu"
-#define VPU_CLK_NAME "vcodec"
 
 #define CODA_IS_ENC BIT(0)
 #define CODA_IS_DEC BIT(1)
@@ -36,6 +36,57 @@ static const struct coda_match_data nxp_coda980_data = {
 	/* For AVC, 4096x2304, 8bit */
 	.sram_size = 0xD000,
 };
+
+/*
+ * clk_vpu is an SCMI clock with CLK_GET_RATE_NOCACHE, so clk_get_rate() sleeps
+ * on a firmware round-trip; cache it for 20ms since DVFS retunes at most every
+ * 250ms. The cache is lockless: the only writer is the per-core threaded IRQ.
+ */
+#define CODA_CLK_RATE_CACHE_NS (20 * NSEC_PER_MSEC)
+
+static void coda_vpu_get_clk(struct vpu_device *vpu)
+{
+	int i;
+
+	if (!vpu || !vpu->num_clks || vpu->clk_vpu)
+		return;
+
+	for (i = 0; i < vpu->num_clks; i++) {
+		if (vpu->clks[i].id && !strcmp(vpu->clks[i].id, "vpu")) {
+			vpu->clk_vpu = vpu->clks[i].clk;
+			return;
+		}
+	}
+
+	vpu->clk_vpu = vpu->clks[0].clk;
+}
+
+unsigned long coda_vpu_get_clk_rate(struct vpu_device *vpu)
+{
+	ktime_t now;
+
+	if (!vpu || !vpu->clk_vpu)
+		return 0;
+
+	now = ktime_get_raw();
+	if (!vpu->clk_rate ||
+	    ktime_to_ns(now - vpu->clk_rate_ts) >= CODA_CLK_RATE_CACHE_NS) {
+		vpu->clk_rate = clk_get_rate(vpu->clk_vpu);
+		vpu->clk_rate_ts = now;
+	}
+
+	return vpu->clk_rate;
+}
+
+u64 coda_vpu_cycle_to_ns(struct vpu_device *vpu, u64 cycle)
+{
+	unsigned long rate = coda_vpu_get_clk_rate(vpu);
+
+	if (!rate)
+		return 0;
+
+	return div_u64(cycle * NSEC_PER_SEC, rate);
+}
 
 static u8 coda_vpu_char_to_hex(u8 char_in)
 {
@@ -259,6 +310,7 @@ static int coda_vpu_probe(struct platform_device *pdev)
 		ret = 0;
 	}
 	vpu->num_clks = ret;
+	coda_vpu_get_clk(vpu);
 
 	ret = v4l2_device_register(&pdev->dev, &vpu->v4l2_dev);
 	if (ret) {

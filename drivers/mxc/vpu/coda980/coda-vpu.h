@@ -60,4 +60,7 @@ static inline bool coda_vpu_both_queues_are_streaming(struct vpu_instance *inst)
 int coda_vpu_enc_register_device(struct vpu_device *vpu);
 void coda_vpu_enc_unregister_device(struct vpu_device *vpu);
 
+unsigned long coda_vpu_get_clk_rate(struct vpu_device *vpu);
+u64 coda_vpu_cycle_to_ns(struct vpu_device *vpu, u64 cycle);
+
 #endif
