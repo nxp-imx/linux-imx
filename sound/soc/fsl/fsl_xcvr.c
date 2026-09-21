@@ -74,6 +74,7 @@ static const struct fsl_xcvr_pll_conf {
 	u32 fout; /* Fout = Fref*(MFI + MFN/MFD), Fref is 24MHz */
 } fsl_xcvr_pll_cfg[] = {
 	{ .mfi = 54, .mfn = 1,  .mfd = 6,   .fout = 1300000000, }, /* 1.3 GHz */
+	{ .mfi = 27, .mfn = 1,  .mfd = 6,   .fout = 652000000, },   /* eARC RX low sample rate */
 	{ .mfi = 32, .mfn = 96, .mfd = 125, .fout = 786432000, },  /* 8000 Hz */
 	{ .mfi = 30, .mfn = 66, .mfd = 625, .fout = 722534400, },  /* 11025 Hz */
 	{ .mfi = 29, .mfn = 1,  .mfd = 6,   .fout = 700000000, },  /* 700 MHz */
@@ -435,7 +436,7 @@ static int fsl_xcvr_en_phy_pll(struct fsl_xcvr *xcvr, u32 freq, bool tx)
 		return -EINVAL;
 	}
 
-	if (xcvr->mode == FSL_XCVR_MODE_EARC) { /* eARC mode */
+	if (xcvr->mode == FSL_XCVR_MODE_EARC && tx) { /* eARC TX */
 		/* PHY: CTRL_SET: TX_DIFF_OE, PHY_EN */
 		regmap_set_bits(xcvr->regmap_phy, FSL_XCVR_PHY_CTRL,
 				FSL_XCVR_PHY_CTRL_TSDIFF_OE |
@@ -443,6 +444,12 @@ static int fsl_xcvr_en_phy_pll(struct fsl_xcvr *xcvr, u32 freq, bool tx)
 		/* PHY: CTRL2_SET: EARC_TX_MODE */
 		regmap_set_bits(xcvr->regmap_phy, FSL_XCVR_PHY_CTRL2,
 				FSL_XCVR_PHY_CTRL2_EARC_TXMS);
+	} else if (xcvr->mode == FSL_XCVR_MODE_EARC) { /* eARC RX */
+		/* PHY: CTRL_SET: RX_DIFF_IE, RX_CM_EN, PHY_EN */
+		regmap_set_bits(xcvr->regmap_phy, FSL_XCVR_PHY_CTRL,
+				FSL_XCVR_PHY_CTRL_RX_DIFF_IE |
+				FSL_XCVR_PHY_CTRL_RX_CM_EN |
+				FSL_XCVR_PHY_CTRL_PHY_EN);
 	} else if (!tx) { /* SPDIF / ARC RX mode */
 		if (xcvr->mode == FSL_XCVR_MODE_SPDIF)
 			/* PHY: CTRL_SET: SPDIF_EN */
@@ -596,6 +603,21 @@ static int fsl_xcvr_prepare(struct snd_pcm_substream *substream,
 						FSL_XCVR_RX_DPTH_CTRL_LAYB_CTRL);
 			if (ret < 0) {
 				dev_err(dai->dev, "Failed to clr TX_DPTH: %d\n", ret);
+				return ret;
+			}
+
+			/*
+			 * Program the eARC RX reference/CDR PLL from the
+			 * driver instead of relying on the M0+ firmware fixed 1.3 GHz.
+			 * A single fixed PLL mis-centers the CDR sampling window at
+			 * low sample rates (e.g. 32 kHz) and causes intermittent bit
+			 * errors. Use a lower PLL for low rates, 1.3 GHz otherwise.
+			 */
+			ret = fsl_xcvr_en_phy_pll(xcvr,
+						  (r < 48000) ? 652000000 : 1300000000,
+						  tx);
+			if (ret < 0) {
+				dev_err(dai->dev, "Failed to set eARC RX PLL: %d\n", ret);
 				return ret;
 			}
 		}
