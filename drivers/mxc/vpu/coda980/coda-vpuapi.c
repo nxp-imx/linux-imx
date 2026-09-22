@@ -279,6 +279,8 @@ int coda_vpuapi_enc_get_output_info(struct vpu_instance *inst, struct coda_enc_o
 		goto unlock;
 	}
 
+	coda_vpu_util_account(vpu, info, inst->id);
+
 	if (info->recon_frame_index >= 0)
 		info->pts = p_enc_info->pts_map[info->enc_src_idx];
 
