@@ -1082,6 +1082,9 @@ int wave5_vpu_dec_get_result(struct vpu_instance *inst, struct dec_output_info *
 	result->dec_decode_start_tick = vpu_read_reg(inst->dev, W5_RET_DEC_DECODING_START_TICK);
 	result->dec_decode_end_tick = vpu_read_reg(inst->dev, W5_RET_DEC_DECODING_END_TICK);
 
+	result->byte_pos_frame_start = vpu_read_reg(inst->dev, W5_RET_DEC_AU_START_POS);
+	result->byte_pos_frame_end = vpu_read_reg(inst->dev, W5_RET_DEC_AU_END_POS);
+
 	decode_start_tick = max(result->dec_host_cmd_tick, vpu_dev->last_performance_cycles);
 	result->frame_cycle = (result->dec_decode_end_tick - decode_start_tick) *
 			      p_dec_info->cycle_per_tick;

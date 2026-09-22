@@ -41,6 +41,20 @@ static const struct wave5_match_data nxp_wave511_data = {
 static int vpu_poll_interval = 5;
 module_param(vpu_poll_interval, int, 0644);
 
+#define WAVE5_UTIL_WINDOW_MS_MIN 500
+#define WAVE5_UTIL_WINDOW_MS_MAX 60000
+
+static unsigned int util_window_ms = 3000;
+module_param(util_window_ms, uint, 0644);
+MODULE_PARM_DESC(util_window_ms,
+		 "VPU core utilization window in ms (default 3000, clamped to 500..60000)");
+
+unsigned int wave5_vpu_util_window_ms(void)
+{
+	return clamp(util_window_ms, (unsigned int)WAVE5_UTIL_WINDOW_MS_MIN,
+		     (unsigned int)WAVE5_UTIL_WINDOW_MS_MAX);
+}
+
 #define WAVE5_CLK_RATE_CACHE_NS (20 * NSEC_PER_MSEC)
 
 static void wave5_vpu_get_clk(struct vpu_device *vpu_dev)
@@ -362,6 +376,8 @@ static void wave5_vpu_on_boot(struct device *dev)
 	vpu_dev->product_code = wave5_vdi_read_register(vpu_dev, W5_VPU_RET_PRODUCT_VERSION);
 	vpu_dev->product = wave5_vpu_get_product_id(vpu_dev);
 
+	wave5_vpu_util_reset_cursor(vpu_dev);
+
 	ret = wave5_vpu_get_version_info(dev, &revision, &product_id);
 	if (ret) {
 		dev_err(dev, "vpu_get_version_info fail: %d\n", ret);
@@ -492,6 +508,7 @@ static int wave5_vpu_probe(struct platform_device *pdev)
 		return ret;
 
 	spin_lock_init(&dev->inst_lock);
+	wave5_vpu_util_init(dev);
 	dev_set_drvdata(&pdev->dev, dev);
 	dev->dev = &pdev->dev;
 	dev->res = match_data;

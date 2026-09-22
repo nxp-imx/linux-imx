@@ -5,6 +5,7 @@
  * Copyright (C) 2026 CHIPS&MEDIA INC
  */
 
+#include <linux/math64.h>
 #include <linux/types.h>
 #include "wave5-helper.h"
 #include "wave5-vpu-dbg.h"
@@ -22,6 +23,44 @@ static char *wave5_flow_name[] = {
 	[WAVE5_VPU_FLOW_EOS] = "eos",
 	[WAVE5_VPU_FLOW_MAXIMUM] = "unknown",
 };
+
+static void wave5_vpu_dbg_usage(struct seq_file *s, struct vpu_instance *inst)
+{
+	struct wave5_util_snapshot util;
+	u32 i;
+
+	wave5_vpu_util_get(inst->dev, &util);
+
+	seq_printf(s, "vpu usage [%s] window %u ms\n",
+		   dev_name(inst->dev->dev), util.window_ms);
+	seq_printf(s, "  vpu: %u.%u %%   vpu engine: %u.%u %%\n",
+		   util.work_permille / 10, util.work_permille % 10,
+		   util.eng_permille / 10, util.eng_permille % 10);
+	seq_printf(s, "  window frames %u, span %llu ms, cmds %llu, dropped %llu, overlaps %llu\n",
+		   util.win_frames, div64_u64(util.span_ns, NSEC_PER_MSEC),
+		   util.total_cmds, util.dropped, util.overlaps);
+
+	if (!util.nr_recent)
+		return;
+
+	seq_puts(s, "  recent frames (newest first):\n");
+	seq_printf(s, "    %11s %4s %9s %9s %8s %8s %8s\n",
+		   "ms_ago", "inst", "frame_us", "proc_us",
+		   "seek_us", "parse_us", "size");
+	for (i = 0; i < util.nr_recent; i++) {
+		struct wave5_util_frame *f = &util.recent[i];
+		u64 ago_us = div64_u64(util.now_ns - f->ts, NSEC_PER_USEC);
+		char ago[16];
+
+		scnprintf(ago, sizeof(ago), "-%llu.%03u",
+			  ago_us / 1000, (u32)(ago_us % 1000));
+		seq_printf(s, "    %11s %4u %9llu %9llu %8u %8u %8u\n",
+			   ago, f->inst_id,
+			   div64_u64(f->work_busy_ns, NSEC_PER_USEC),
+			   div64_u64(f->eng_busy_ns, NSEC_PER_USEC),
+			   f->seek_us, f->parse_us, f->frame_size);
+	}
+}
 
 static int wave5_vpu_dbg_instance(struct seq_file *s, void *data)
 {
@@ -159,6 +198,8 @@ static int wave5_vpu_dbg_instance(struct seq_file *s, void *data)
 	num = scnprintf(str, sizeof(str), "\n");
 	if (seq_write(s, str, num))
 		return 0;
+
+	wave5_vpu_dbg_usage(s, inst);
 
 	num = scnprintf(str, sizeof(str), "flow:\n");
 	if (seq_write(s, str, num))

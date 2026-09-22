@@ -514,6 +514,8 @@ int wave5_vpu_dec_get_output_info(struct vpu_instance *inst, struct dec_output_i
 		return ret;
 	}
 
+	wave5_vpu_util_account(vpu_dev, info, p_dec_info->cycle_per_tick, inst->id);
+
 	decoded_index = info->index_frame_decoded;
 
 	/* calculate display frame region */
