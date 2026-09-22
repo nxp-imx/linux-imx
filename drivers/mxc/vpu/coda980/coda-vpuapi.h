@@ -445,6 +445,16 @@ struct vpu_instance_ops {
 	void (*finish_process)(struct vpu_instance *inst);
 };
 
+struct coda_performance_info {
+	ktime_t ts_start; /* session start, stamped at output streamon */
+	ktime_t ts_first; /* first completed frame */
+	ktime_t ts_last; /* last completed frame */
+	s64 latency_first;
+	s64 latency_max;
+	s64 min_process_time;
+	s64 max_process_time;
+};
+
 struct vpu_instance {
 	struct v4l2_fh v4l2_fh;
 	struct v4l2_ctrl_handler v4l2_ctrl_hdl;
@@ -490,6 +500,7 @@ struct vpu_instance {
 	u32 qp_min;
 	u32 qp_max;
 	u64 total_frame_size;
+	struct coda_performance_info performance;
 
 	struct dentry *debugfs;
 	struct imx_mur_node *recorder;
