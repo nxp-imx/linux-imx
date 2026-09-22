@@ -316,6 +316,27 @@ exit:
 	return ret;
 }
 
+static void coda_vpu_enc_update_performance(struct vpu_instance *inst,
+					    struct vpu_buffer *src_vpu_buf)
+{
+	struct coda_performance_info *perf = &inst->performance;
+	s64 latency = inst->ts_finish - src_vpu_buf->ts_input;
+	s64 process_time = inst->ts_finish - inst->ts_start;
+
+	if (!perf->ts_first)
+		perf->ts_first = inst->ts_finish;
+	perf->ts_last = inst->ts_finish;
+
+	if (!perf->latency_first)
+		perf->latency_first = latency;
+	perf->latency_max = max_t(s64, latency, perf->latency_max);
+
+	if (!perf->min_process_time || perf->min_process_time > process_time)
+		perf->min_process_time = process_time;
+	if (perf->max_process_time < process_time)
+		perf->max_process_time = process_time;
+}
+
 static void coda_vpu_enc_handle_encoded_frame(struct vpu_instance *inst,
 					      struct coda_enc_output_info *info)
 {
@@ -352,6 +373,8 @@ static void coda_vpu_enc_handle_encoded_frame(struct vpu_instance *inst,
 		inst->total_hw_time +=
 			coda_vpu_cycle_to_ns(inst->vpu_dev, info->frame_cycle);
 	inst->processed_buf_num++;
+
+	coda_vpu_enc_update_performance(inst, src_vpu_buf);
 
 	inst->total_frame_size += info->bitstream_buf_size;
 	inst->qp_sum += info->avg_ctu_qp;
@@ -428,6 +451,8 @@ static void coda_vpu_enc_buf_queue(struct vb2_buffer *vb)
 
 	vpu_buf->consumed = false;
 	vpu_buf->average_qp = 0;
+	if (V4L2_TYPE_IS_OUTPUT(vb->type))
+		vpu_buf->ts_input = ktime_get_raw();
 	v4l2_m2m_buf_queue(inst->v4l2_fh.m2m_ctx, vbuf);
 }
 
@@ -1257,6 +1282,7 @@ static int coda_vpu_enc_start_streaming(struct vb2_queue *q, unsigned int count)
 		ret = coda_vpu_enc_create_instance(inst);
 		if (ret)
 			goto exit;
+		inst->performance.ts_start = ktime_get_raw();
 	}
 
 	if (inst->state == VPU_INST_STATE_OPEN) {
@@ -1318,6 +1344,7 @@ static void coda_vpu_enc_stop_streaming(struct vb2_queue *q)
 		inst->qp_min = 0;
 		inst->qp_max = 0;
 		inst->total_frame_size = 0;
+		memset(&inst->performance, 0, sizeof(inst->performance));
 	} else {
 		inst->eos = false;
 		inst->queued_dst_buf_num = 0;

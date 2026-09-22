@@ -147,6 +147,7 @@ static int coda_vpu_dbg_show(struct seq_file *s, void *data)
 {
 	struct vpu_instance *inst = s->private;
 	struct vpu_enc_controls *ctrls = &inst->enc_ctrls;
+	struct coda_performance_info *perf = &inst->performance;
 	struct vb2_queue *vq;
 	s64 tmp;
 	s64 fps;
@@ -199,6 +200,10 @@ static int coda_vpu_dbg_show(struct seq_file *s, void *data)
 
 	seq_puts(s, "fps");
 	tmp = MSEC_PER_SEC * inst->processed_buf_num;
+	if (perf->ts_last > perf->ts_first + NSEC_PER_MSEC) {
+		fps = DIV_ROUND_CLOSEST(tmp, (perf->ts_last - perf->ts_first) / NSEC_PER_MSEC);
+		seq_printf(s, " actual: %lld;", fps);
+	}
 	if (inst->total_sw_time) {
 		fps = DIV_ROUND_CLOSEST(tmp, inst->total_sw_time / NSEC_PER_MSEC);
 		seq_printf(s, " sw: %lld;", fps);
@@ -208,6 +213,19 @@ static int coda_vpu_dbg_show(struct seq_file *s, void *data)
 		seq_printf(s, " hw: %lld", fps);
 	}
 	seq_puts(s, "\n");
+
+	seq_printf(s, "latency(ms) first: %llu.%06llu, max %llu.%06llu, setup %llu.%06llu\n",
+		   perf->latency_first / NSEC_PER_MSEC,
+		   perf->latency_first % NSEC_PER_MSEC,
+		   perf->latency_max / NSEC_PER_MSEC,
+		   perf->latency_max % NSEC_PER_MSEC,
+		   (perf->ts_first - perf->ts_start) / NSEC_PER_MSEC,
+		   (perf->ts_first - perf->ts_start) % NSEC_PER_MSEC);
+	seq_printf(s, "process frame time(ms) min: %llu.%06llu, max %llu.%06llu\n",
+		   perf->min_process_time / NSEC_PER_MSEC,
+		   perf->min_process_time % NSEC_PER_MSEC,
+		   perf->max_process_time / NSEC_PER_MSEC,
+		   perf->max_process_time % NSEC_PER_MSEC);
 
 	if (inst->processed_buf_num) {
 		u32 qp_avg = div64_ul(inst->qp_sum, inst->processed_buf_num);

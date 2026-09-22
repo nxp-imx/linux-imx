@@ -22,6 +22,7 @@ struct vpu_buffer {
 	struct v4l2_m2m_buffer v4l2_m2m_buf;
 	bool consumed;
 	u32 average_qp;
+	ktime_t ts_input;
 };
 
 enum vpu_fmt_type {
