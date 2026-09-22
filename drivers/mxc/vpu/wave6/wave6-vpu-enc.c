@@ -980,6 +980,17 @@ static void wave6_handle_encoded_frame(struct vpu_instance *inst,
 	dst_vpu_buf = wave6_to_vpu_buf(dst_buf);
 
 	dst_vpu_buf->average_qp = info->avg_ctu_qp;
+	inst->qp_sum += info->avg_ctu_qp;
+	inst->total_frame_size += info->bitstream_size;
+	if (!inst->processed_buf_num) {
+		inst->qp_min = info->avg_ctu_qp;
+		inst->qp_max = info->avg_ctu_qp;
+	} else {
+		if (info->avg_ctu_qp < inst->qp_min)
+			inst->qp_min = info->avg_ctu_qp;
+		if (info->avg_ctu_qp > inst->qp_max)
+			inst->qp_max = info->avg_ctu_qp;
+	}
 	dst_vpu_buf->ts_input = vpu_buf->ts_input;
 	dst_vpu_buf->ts_start = vpu_buf->ts_start;
 	dst_vpu_buf->ts_finish = ktime_get_raw();
@@ -2642,6 +2653,10 @@ static void wave6_vpu_enc_stop_streaming(struct vb2_queue *q)
 		inst->processed_buf_num = 0;
 		inst->error_buf_num = 0;
 		inst->sequence = 0;
+		inst->qp_sum = 0;
+		inst->qp_min = 0;
+		inst->qp_max = 0;
+		inst->total_frame_size = 0;
 		v4l2_m2m_set_src_buffered(inst->v4l2_fh.m2m_ctx, false);
 	} else {
 		inst->eos = false;

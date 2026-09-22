@@ -1059,6 +1059,11 @@ struct vpu_instance {
 	struct dec_scaler_info scaler_info;
 	bool error_recovery;
 
+	u64 qp_sum;
+	u32 qp_min;
+	u32 qp_max;
+	u64 total_frame_size;
+
 	struct vpu_performance_info performance;
 
 	struct dentry *debugfs;
