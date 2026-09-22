@@ -393,12 +393,9 @@ enum query_opt {
 #define W5_RET_DEC_PIC_SIZE                 (W5_REG_BASE + 0x014C)
 #define W5_RET_DEC_CROP_TOP_BOTTOM          (W5_REG_BASE + 0x0150)
 #define W5_RET_DEC_CROP_LEFT_RIGHT          (W5_REG_BASE + 0x0154)
-/*
- * #define W5_RET_DEC_AU_START_POS             (W5_REG_BASE + 0x0158)
- * => Access unit (AU) Bitstream start position
- * #define W5_RET_DEC_AU_END_POS               (W5_REG_BASE + 0x015C)
- * => Access unit (AU) Bitstream end position
- */
+/* Access unit (AU) bitstream start/end position */
+#define W5_RET_DEC_AU_START_POS             (W5_REG_BASE + 0x0158)
+#define W5_RET_DEC_AU_END_POS               (W5_REG_BASE + 0x015C)
 
 /*
  * Decoded picture type:

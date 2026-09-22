@@ -384,6 +384,8 @@ struct dec_output_info {
 	int temporal_id; /* temporal ID of the picture */
 	dma_addr_t rd_ptr; /* stream buffer read pointer for the current decoder instance */
 	dma_addr_t wr_ptr; /* stream buffer write pointer for the current decoder instance */
+	dma_addr_t byte_pos_frame_start; /* AU start position in the bitstream buffer */
+	dma_addr_t byte_pos_frame_end;   /* AU end position in the bitstream buffer */
 	struct frame_buffer disp_frame;
 	u32 frame_display_flag; /* it reports a frame buffer flag to be displayed */
 	/**
@@ -468,6 +470,64 @@ struct vpu_irq_status {
 	u32 seq_done;
 };
 
+#define WAVE5_UTIL_EVENTS 1024
+
+struct wave5_util_event {
+	u64 ts;
+	u64 work_busy_ns;
+	u64 eng_busy_ns;
+	u32 seek_us;
+	u32 parse_us;
+	u32 frame_size;
+	u32 inst_id;
+};
+
+struct wave5_util_cursor {
+	u32 prev_end;
+	bool has_prev;
+};
+
+struct wave5_core_util {
+	spinlock_t lock; /* protects the whole struct */
+	struct wave5_util_event events[WAVE5_UTIL_EVENTS];
+	u64 head;
+	u64 total_work_busy_ns;
+	u64 total_eng_busy_ns;
+	u64 total_cmds;
+	u64 dropped;
+	u64 overlaps;
+	struct wave5_util_cursor work_cur;
+	struct wave5_util_cursor eng_cur;
+};
+
+struct wave5_util_frame {
+	u64 ts;
+	u64 work_busy_ns;
+	u64 eng_busy_ns;
+	u32 seek_us;
+	u32 parse_us;
+	u32 frame_size;
+	u32 inst_id;
+};
+
+#define WAVE5_UTIL_RECENT 16
+
+struct wave5_util_snapshot {
+	u32 window_ms;
+	u64 win_work_busy_ns;
+	u64 win_eng_busy_ns;
+	u64 span_ns;
+	u32 win_frames;
+	u32 work_permille;
+	u32 eng_permille;
+	u64 total_cmds;
+	u64 dropped;
+	u64 overlaps;
+	u64 now_ns;
+	u32 nr_recent;
+	struct wave5_util_frame recent[WAVE5_UTIL_RECENT];
+};
+
 struct vpu_device {
 	struct device *dev;
 	struct v4l2_device v4l2_dev;
@@ -506,6 +566,7 @@ struct vpu_device {
 	u8 vpu_id;
 	bool secure_mode;
 	struct imx_mur_node *recorder;
+	struct wave5_core_util util;
 };
 
 struct vpu_instance;
@@ -644,4 +705,12 @@ bool wave5_vpu_dec_is_cq_done(struct vpu_instance *inst);
 
 int wave5_allocate_secure_dma_memory(struct device *dev, struct vpu_buf *vb);
 void wave5_free_secure_dma_memory(struct vpu_buf *vb);
+
+void wave5_vpu_util_init(struct vpu_device *dev);
+void wave5_vpu_util_account(struct vpu_device *dev, const struct dec_output_info *info,
+			    u32 cycle_per_tick, u32 inst_id);
+void wave5_vpu_util_reset_cursor(struct vpu_device *dev);
+void wave5_vpu_util_get(struct vpu_device *dev, struct wave5_util_snapshot *out);
+unsigned int wave5_vpu_util_window_ms(void);
+
 #endif
