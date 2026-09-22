@@ -37,6 +37,20 @@ static const struct coda_match_data nxp_coda980_data = {
 	.sram_size = 0xD000,
 };
 
+#define CODA_UTIL_WINDOW_MS_MIN 500
+#define CODA_UTIL_WINDOW_MS_MAX 60000
+
+static unsigned int util_window_ms = 3000;
+module_param(util_window_ms, uint, 0644);
+MODULE_PARM_DESC(util_window_ms,
+		 "VPU core utilization window in ms (default 3000, clamped to 500..60000)");
+
+unsigned int coda_vpu_util_window_ms(void)
+{
+	return clamp(util_window_ms, (unsigned int)CODA_UTIL_WINDOW_MS_MIN,
+		     (unsigned int)CODA_UTIL_WINDOW_MS_MAX);
+}
+
 /*
  * clk_vpu is an SCMI clock with CLK_GET_RATE_NOCACHE, so clk_get_rate() sleeps
  * on a firmware round-trip; cache it for 20ms since DVFS retunes at most every
@@ -237,6 +251,7 @@ static int coda_vpu_probe(struct platform_device *pdev)
 	ida_init(&vpu->inst_ida);
 	mutex_init(&vpu->dev_lock);
 	mutex_init(&vpu->hw_lock);
+	coda_vpu_util_init(vpu);
 	init_completion(&vpu->irq_done);
 	dev_set_drvdata(&pdev->dev, vpu);
 	vpu->dev = &pdev->dev;
