@@ -20,6 +20,7 @@
 #include "wave6-vpu-ctrl.h"
 
 struct vpu_attr;
+struct vpu_device;
 
 enum vpu_instance_type {
 	VPU_INST_TYPE_DEC	= 0,
@@ -368,6 +369,67 @@ struct report_cycle {
 	u32 proc_cycle;
 	u32 vpu_cycle;
 };
+
+#define WAVE6_UTIL_EVENTS 1024
+
+struct wave6_util_event {
+	u64 ts;
+	u64 frame_busy_ns;
+	u64 proc_busy_ns;
+	u32 frame_size;
+	u32 average_qp;
+	u32 inst_id;
+};
+
+struct wave6_core_util {
+	spinlock_t lock; /* protects the whole struct */
+	struct wave6_util_event events[WAVE6_UTIL_EVENTS];
+	u64 head;
+	u64 total_frame_busy_ns;
+	u64 total_proc_busy_ns;
+	u64 total_cmds;
+	u64 dropped;
+	u64 overlaps;
+	u32 prev_frame_end;
+	u32 prev_proc_end;
+	bool has_prev;
+};
+
+struct wave6_util_frame {
+	u64 ts;
+	u64 frame_busy_ns;
+	u64 proc_busy_ns;
+	u32 frame_size;
+	u32 average_qp;
+	u32 inst_id;
+};
+
+#define WAVE6_UTIL_RECENT 16
+
+struct wave6_util_snapshot {
+	u32 window_ms;
+	u64 win_frame_busy_ns;
+	u64 win_proc_busy_ns;
+	u64 span_ns;
+	u32 win_frames;
+	u32 frame_permille;
+	u32 proc_permille;
+	u64 total_cmds;
+	u64 dropped;
+	u64 overlaps;
+	u64 now_ns;
+	u32 nr_recent;
+	struct wave6_util_frame recent[WAVE6_UTIL_RECENT];
+};
+
+void wave6_vpu_util_init(struct vpu_device *dev);
+void wave6_vpu_util_account(struct vpu_device *dev,
+			    const struct report_cycle *cycle,
+			    u32 cycle_per_tick,
+			    u32 inst_id, u32 frame_size, u32 average_qp);
+void wave6_vpu_util_get(struct vpu_device *dev, struct wave6_util_snapshot *out);
+unsigned int wave6_vpu_util_window_ms(void);
+void wave6_vpu_util_reset_cursor(struct vpu_device *dev);
 
 struct color_param {
 	u32 chroma_sample_position;
@@ -909,6 +971,8 @@ struct vpu_device {
 	struct imx_mur_node *recorder;
 
 	bool force_dma_sync;
+
+	struct wave6_core_util util;
 };
 
 struct vpu_instance;

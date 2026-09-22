@@ -382,6 +382,16 @@ int wave6_vpu_dec_get_output_info(struct vpu_instance *inst, struct dec_output_i
 	if (ret) {
 		info->rd_ptr = p_dec_info->stream_rd_ptr;
 		info->wr_ptr = p_dec_info->stream_wr_ptr;
+	} else {
+		u32 frame_size = 0;
+
+		if (info->byte_pos_frame_end >= info->byte_pos_frame_start)
+			frame_size = info->byte_pos_frame_end -
+				     info->byte_pos_frame_start;
+
+		wave6_vpu_util_account(vpu_dev, &info->cycle,
+				       p_dec_info->cycle_per_tick,
+				       inst->id, frame_size, 0);
 	}
 
 	mutex_unlock(&vpu_dev->hw_lock);
@@ -815,6 +825,7 @@ int wave6_vpu_enc_get_output_info(struct vpu_instance *inst, struct enc_output_i
 {
 	int ret;
 	struct vpu_device *vpu_dev = inst->dev;
+	struct enc_info *p_enc_info = &inst->codec_info->enc_info;
 
 	if (!info)
 		return -EINVAL;
@@ -822,6 +833,11 @@ int wave6_vpu_enc_get_output_info(struct vpu_instance *inst, struct enc_output_i
 	mutex_lock(&vpu_dev->hw_lock);
 
 	ret = wave6_vpu_enc_get_result(inst, info);
+	if (!ret)
+		wave6_vpu_util_account(vpu_dev, &info->cycle,
+				       p_enc_info->cycle_per_tick,
+				       inst->id, info->bitstream_size,
+				       (u32)info->avg_ctu_qp);
 
 	mutex_unlock(&vpu_dev->hw_lock);
 

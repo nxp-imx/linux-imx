@@ -38,6 +38,13 @@
 static unsigned int debug;
 module_param(debug, uint, 0644);
 
+#define WAVE6_UTIL_WINDOW_MS_MIN 500
+#define WAVE6_UTIL_WINDOW_MS_MAX 60000
+static unsigned int util_window_ms = 3000;
+module_param(util_window_ms, uint, 0644);
+MODULE_PARM_DESC(util_window_ms,
+		 "VPU core utilization window in ms (default 3000, clamped to 500..60000)");
+
 struct wave6_match_data {
 	int codec_types;
 	u32 compatible_fw_version;
@@ -51,6 +58,12 @@ static const struct wave6_match_data wave633c_data = {
 unsigned int wave6_vpu_debug(void)
 {
 	return debug;
+}
+
+unsigned int wave6_vpu_util_window_ms(void)
+{
+	return clamp(util_window_ms, (unsigned int)WAVE6_UTIL_WINDOW_MS_MIN,
+		     (unsigned int)WAVE6_UTIL_WINDOW_MS_MAX);
 }
 
 static void wave6_vpu_get_clk(struct vpu_device *vpu_dev)
@@ -213,6 +226,8 @@ static void wave6_vpu_on_boot(struct device *dev)
 			version & 0xFFFF);
 
 	wave6_vpu_get_clk(vpu_dev);
+
+	wave6_vpu_util_reset_cursor(vpu_dev);
 }
 
 void wave6_vpu_activate(struct vpu_device *dev)
@@ -282,6 +297,7 @@ static int wave6_vpu_probe(struct platform_device *pdev)
 	mutex_init(&dev->hw_lock);
 	spin_lock_init(&dev->inst_lock);
 	INIT_LIST_HEAD(&dev->instances);
+	wave6_vpu_util_init(dev);
 	dev_set_drvdata(&pdev->dev, dev);
 	dev->dev = &pdev->dev;
 	dev->res = match_data;
