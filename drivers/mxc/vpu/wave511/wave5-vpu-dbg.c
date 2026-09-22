@@ -78,6 +78,10 @@ static int wave5_vpu_dbg_instance(struct seq_file *s, void *data)
 	if (!inst->v4l2_fh.m2m_ctx)
 		return 0;
 
+	num = scnprintf(str, sizeof(str), "[Decoder]\n");
+	if (seq_write(s, str, num))
+		return 0;
+
 	num = scnprintf(str, sizeof(str), "%s : product 0x%x, fw_ver %d.%d.%d(r%u)\n",
 			dev_name(inst->dev->dev), inst->dev->product_code,
 			(p_attr->fw_api_version >> 24) & 0xFF,
@@ -196,6 +200,31 @@ static int wave5_vpu_dbg_instance(struct seq_file *s, void *data)
 			return 0;
 	}
 	num = scnprintf(str, sizeof(str), "\n");
+	if (seq_write(s, str, num))
+		return 0;
+
+	num = scnprintf(str, sizeof(str),
+			"latency(ms) first: %llu.%06llu, max %llu.%06llu, setup %llu.%06llu\n",
+			perf->latency_first / NSEC_PER_MSEC,
+			perf->latency_first % NSEC_PER_MSEC,
+			perf->latency_max / NSEC_PER_MSEC,
+			perf->latency_max % NSEC_PER_MSEC,
+			(perf->ts_first - perf->ts_start) / NSEC_PER_MSEC,
+			(perf->ts_first - perf->ts_start) % NSEC_PER_MSEC);
+	if (seq_write(s, str, num))
+		return 0;
+
+	num = scnprintf(str, sizeof(str),
+			"process frame time(ms) min: %llu.%06llu, max %llu.%06llu\n",
+			perf->min_process_time / NSEC_PER_MSEC,
+			perf->min_process_time % NSEC_PER_MSEC,
+			perf->max_process_time / NSEC_PER_MSEC,
+			perf->max_process_time % NSEC_PER_MSEC);
+	if (seq_write(s, str, num))
+		return 0;
+
+	num = scnprintf(str, sizeof(str), "memory usage : %lu\n",
+			imx_mur_long_read(inst->recorder));
 	if (seq_write(s, str, num))
 		return 0;
 
