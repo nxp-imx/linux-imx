@@ -1786,6 +1786,7 @@ static int wave5_vpu_dec_start_streaming(struct vb2_queue *q, unsigned int count
 
 		memset(&open_param, 0, sizeof(struct dec_open_param));
 
+		inst->performance.ts_start = ktime_get_raw();
 		wave5_vpu_activate(inst->dev);
 		ret = pm_runtime_resume_and_get(inst->dev->dev);
 		if (ret) {
