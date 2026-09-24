@@ -994,7 +994,10 @@ static int wave5_vpu_ctrl_probe(struct platform_device *pdev)
 	if (!ctrl)
 		return -ENOMEM;
 
-	mutex_init(&ctrl->ctrl_lock);
+	ret = devm_mutex_init(&pdev->dev, &ctrl->ctrl_lock);
+	if (ret)
+		return ret;
+
 	init_waitqueue_head(&ctrl->load_fw_wq);
 	INIT_LIST_HEAD(&ctrl->entities);
 	dev_set_drvdata(&pdev->dev, ctrl);
@@ -1078,7 +1081,6 @@ exit:
 				   ctrl->boot_mem.size,
 				   DMA_BIDIRECTIONAL,
 				   0);
-	mutex_destroy(&ctrl->ctrl_lock);
 	return ret;
 }
 
@@ -1112,7 +1114,6 @@ static void wave5_vpu_ctrl_remove(struct platform_device *pdev)
 				   0);
 	imx_mur_long_sub_and_del_by_name(ctrl->recorder, ctrl->boot_mem.size, "boot_mem");
 	imx_mur_destroy_node(ctrl->recorder);
-	mutex_destroy(&ctrl->ctrl_lock);
 }
 
 #ifdef CONFIG_PM

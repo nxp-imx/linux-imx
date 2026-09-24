@@ -58,7 +58,6 @@ struct vb2_v4l2_buffer *wave5_vpu_get_next_dst_buf(struct vpu_instance *inst,
 						   unsigned long target);
 struct vb2_v4l2_buffer *wave5_vpu_get_dst_buffer_by_idx(struct vpu_instance *inst, int index);
 struct vb2_v4l2_buffer *wave5_vpu_get_reusable_buffer(struct vpu_instance *inst, int index);
-struct vb2_v4l2_buffer *wave5_vpu_get_display_buffer(struct vpu_instance *inst, int index);
 bool wave5_vpu_check_fb_available(struct vpu_instance *inst);
 void wave5_vpu_handle_performance(struct vpu_instance *inst, struct vpu_dst_buffer *vpu_buf);
 void wave5_vpu_reset_performace(struct vpu_instance *inst);

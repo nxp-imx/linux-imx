@@ -394,20 +394,6 @@ struct vb2_v4l2_buffer *wave5_vpu_get_reusable_buffer(struct vpu_instance *inst,
 	return NULL;
 }
 
-struct vb2_v4l2_buffer *wave5_vpu_get_display_buffer(struct vpu_instance *inst, int index)
-{
-	struct vb2_v4l2_buffer *vbuf;
-	struct vpu_dst_buffer *vpu_buf;
-
-	vbuf = v4l2_m2m_dst_buf_remove_by_idx(inst->v4l2_fh.m2m_ctx, index);
-	if (!vbuf)
-		return NULL;
-
-	vpu_buf = wave5_to_vpu_dst_buf(vbuf);
-
-	return vbuf;
-}
-
 bool wave5_vpu_check_fb_available(struct vpu_instance *inst)
 {
 	if (hweight_long(inst->avail_dst_bufs) > atomic_read(&inst->queued_dec_cmd))

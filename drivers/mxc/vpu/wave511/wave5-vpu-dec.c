@@ -698,12 +698,14 @@ static bool wave5_vpu_dec_dst_fmt_allowed(struct vpu_instance *inst,
 static void wave5_vpu_dec_optimal_dst_fmt(struct vpu_instance *inst,
 					  struct dec_initial_info *initial_info)
 {
+	u32 prev_fmt = inst->dst_fmt.pixelformat;
+
 	if (initial_info->c_fmt_idc == C_FMT_IDC_YUV400)
 		inst->dst_fmt.pixelformat = V4L2_PIX_FMT_GREY;
 	else if (initial_info->luma_bitdepth == 10)
 		inst->dst_fmt.pixelformat = V4L2_PIX_FMT_P010;
-	else
-		inst->dst_fmt.pixelformat = V4L2_PIX_FMT_NV12;
+	else if (prev_fmt == V4L2_PIX_FMT_P010 || prev_fmt == V4L2_PIX_FMT_GREY)
+		inst->dst_fmt.pixelformat = dec_fmt_list[VPU_FMT_TYPE_RAW][0].v4l2_pix_fmt;
 }
 
 static int handle_dynamic_resolution_change(struct vpu_instance *inst, u32 seq_change_info)
@@ -911,16 +913,19 @@ static void wave5_vpu_dec_finish_decode(struct vpu_instance *inst)
 	}
 
 	if (dec_info.frame_display_flag) {
-		for (int i = 0; i < WAVE5_MAX_FBS; i++) {
-			if ((BIT(i) & dec_info.frame_display_flag))
-				continue;
-			if (wave5_vpu_get_reusable_buffer(inst, i))
-				inst->sequence++;
+		scoped_guard(spinlock_irqsave, &inst->state_spinlock) {
+			for (int i = 0; i < WAVE5_MAX_FBS; i++) {
+				if ((BIT(i) & dec_info.frame_display_flag))
+					continue;
+				if (wave5_vpu_get_reusable_buffer(inst, i))
+					inst->sequence++;
+			}
 		}
 	}
 
 	if (dec_info.index_frame_display >= 0) {
-		disp_buf = wave5_vpu_get_display_buffer(inst, dec_info.index_frame_display);
+		disp_buf = v4l2_m2m_dst_buf_remove_by_idx(m2m_ctx,
+							  dec_info.index_frame_display);
 		if (!disp_buf)
 			dev_warn(inst->dev->dev, "%s: invalid display frame index %i",
 				 __func__, dec_info.index_frame_display);
@@ -1748,7 +1753,6 @@ static void wave5_vpu_dec_buf_queue_dst(struct vb2_buffer *vb)
 
 		vbuf->field = V4L2_FIELD_NONE;
 
-		send_eos_event(inst);
 		v4l2_m2m_last_buffer_done(m2m_ctx, vbuf);
 	} else {
 		if (vpu_buf->registered) {
@@ -1761,10 +1765,12 @@ static void wave5_vpu_dec_buf_queue_dst(struct vb2_buffer *vb)
 			}
 		}
 
-		v4l2_m2m_buf_queue(m2m_ctx, vbuf);
+		scoped_guard(spinlock_irqsave, &inst->state_spinlock) {
+			v4l2_m2m_buf_queue(m2m_ctx, vbuf);
 
-		if (vb->index < WAVE5_MAX_FBS)
-			set_bit(vb->index, &inst->avail_dst_bufs);
+			if (vb->index < WAVE5_MAX_FBS)
+				set_bit(vb->index, &inst->avail_dst_bufs);
+		}
 	}
 }
 
@@ -1931,9 +1937,6 @@ static int streamoff_output(struct vb2_queue *q)
 	inst->sequence = 0;
 	inst->total_dec_cnt = 0;
 	inst->drain_dec_cnt = 0;
-
-	if (v4l2_m2m_has_stopped(m2m_ctx))
-		send_eos_event(inst);
 
 	/* streamoff on output cancels any draining operation */
 	inst->eos = false;

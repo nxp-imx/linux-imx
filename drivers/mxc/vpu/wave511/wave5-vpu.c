@@ -436,8 +436,14 @@ static int wave5_vpu_probe(struct platform_device *pdev)
 		dev_info(&pdev->dev, "it's a follower vpu device\n");
 	}
 
-	mutex_init(&dev->dev_lock);
-	mutex_init(&dev->hw_lock);
+	ret = devm_mutex_init(&pdev->dev, &dev->dev_lock);
+	if (ret)
+		return ret;
+
+	ret = devm_mutex_init(&pdev->dev, &dev->hw_lock);
+	if (ret)
+		return ret;
+
 	spin_lock_init(&dev->inst_lock);
 	dev_set_drvdata(&pdev->dev, dev);
 	dev->dev = &pdev->dev;
@@ -479,7 +485,7 @@ static int wave5_vpu_probe(struct platform_device *pdev)
 	dev->irq = platform_get_irq(pdev, 0);
 	if (dev->irq < 0) {
 		dev_err(&pdev->dev, "failed to get irq resource, falling back to polling\n");
-		hrtimer_setup(&dev->hrtimer, wave5_vpu_timer_callback, CLOCK_MONOTONIC,
+		hrtimer_setup(&dev->hrtimer, &wave5_vpu_timer_callback, CLOCK_MONOTONIC,
 			      HRTIMER_MODE_REL_PINNED);
 		dev->worker = kthread_create_worker(0, "vpu_irq_thread");
 		if (IS_ERR(dev->worker)) {
@@ -571,12 +577,10 @@ static void wave5_vpu_remove(struct platform_device *pdev)
 		hrtimer_cancel(&dev->hrtimer);
 	}
 
-	mutex_destroy(&dev->dev_lock);
-	mutex_destroy(&dev->hw_lock);
-	kfifo_free(&dev->irq_fifo);
-	reset_control_assert(dev->resets);
 	wave5_vpu_dec_unregister_device(dev);
 	v4l2_device_unregister(&dev->v4l2_dev);
+	kfifo_free(&dev->irq_fifo);
+	reset_control_assert(dev->resets);
 	wave5_vdi_free_dma_memory(&dev->temp_vbuf);
 }
 
