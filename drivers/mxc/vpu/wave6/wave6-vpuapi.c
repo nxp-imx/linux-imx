@@ -438,7 +438,11 @@ int wave6_vpu_dec_give_command(struct vpu_instance *inst, enum codec_command cmd
 int wave6_vpu_dec_flush_instance(struct vpu_instance *inst)
 {
 	struct vpu_device *vpu_dev = inst->dev;
+	struct dec_info *p_dec_info = &inst->codec_info->dec_info;
 	int ret;
+
+	if (!p_dec_info->initial_info_obtained)
+		return -EINVAL;
 
 	mutex_lock(&vpu_dev->hw_lock);
 

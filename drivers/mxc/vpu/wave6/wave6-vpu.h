@@ -61,9 +61,14 @@ struct vpu_format {
 	unsigned int flags;
 };
 
-static inline struct vpu_instance *wave6_to_vpu_inst(struct v4l2_fh *vfh)
+static inline struct vpu_instance *wave6_fh_to_vpu_inst(struct v4l2_fh *vfh)
 {
 	return container_of(vfh, struct vpu_instance, v4l2_fh);
+}
+
+static inline struct vpu_instance *wave6_file_to_vpu_inst(struct file *filp)
+{
+	return wave6_fh_to_vpu_inst(file_to_v4l2_fh(filp));
 }
 
 static inline struct vpu_instance *wave6_ctrl_to_vpu_inst(struct v4l2_ctrl *vctrl)

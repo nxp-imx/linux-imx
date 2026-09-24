@@ -177,7 +177,7 @@ int wave6_vpu_wait_interrupt(struct vpu_instance *inst, unsigned int timeout)
 int wave6_vpu_subscribe_event(struct v4l2_fh *fh,
 			      const struct v4l2_event_subscription *sub)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(fh);
+	struct vpu_instance *inst = wave6_fh_to_vpu_inst(fh);
 	bool is_decoder = (inst->type == VPU_INST_TYPE_DEC) ? true : false;
 
 	dev_dbg(inst->dev->dev, "%s: [%s] type: %d id: %d | flags: %d\n",
