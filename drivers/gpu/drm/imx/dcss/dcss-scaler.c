@@ -885,6 +885,16 @@ void dcss_scaler_setup(struct dcss_scaler *scl, int ch_num,
 		pixel_depth = format->depth;
 	}
 
+	/*
+	 * Documentation states that scaler supports frames with a maximum frame
+	 * height of 4096. However, setting the scaler to fetch frames with a
+	 * vertical size of 4096, from DPR, will make the scaler underrun and
+	 * freeze. There are no other settings in the scaler to avoid this,
+	 * unfortunately. Hence, instruct the scaler to only fetch 4095 lines in
+	 * this particular case.
+	 */
+	src_yres = src_yres == 4096 ? 4095 : src_yres;
+
 	use_wrscl = dcss_scaler_fractions_set(ch, src_xres, src_yres, dst_xres,
 					      dst_yres, src_format, dst_format,
 					      PSC_LOC_HORZ_0_VERT_1_OVER_4);
