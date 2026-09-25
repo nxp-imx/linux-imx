@@ -1118,7 +1118,7 @@ static int ox05b1s_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(sd);
 	struct ox05b1s *sensor = client_to_ox05b1s(client);
-	int ret;
+	int ret = 0;
 
 	if (enable) {
 		ret = pm_runtime_resume_and_get(&client->dev);
@@ -1129,7 +1129,8 @@ static int ox05b1s_s_stream(struct v4l2_subdev *sd, int enable)
 			ret = cci_write(sensor->regmap, OX05B1S_REG_SW_STB,
 					0x01, NULL);
 	} else {
-		ret = cci_write(sensor->regmap, OX05B1S_REG_SW_STB, 0x00, NULL);
+		if (!pm_runtime_status_suspended(&client->dev))
+			ret = cci_write(sensor->regmap, OX05B1S_REG_SW_STB, 0x00, NULL);
 	}
 
 	sensor->stream_status = enable;
