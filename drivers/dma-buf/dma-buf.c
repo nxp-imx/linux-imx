@@ -565,7 +565,7 @@ static long dma_buf_ioctl(struct file *file,
 			if (dma_buf_get_contiguous_size(sgt) == dmabuf->size)
 				phys = sg_dma_address(sgt->sgl);
 			else
-				pr_warn("DMA_BUF_IOCTL_PHYS: DMA buffer is not contiguous\n");
+				pr_debug("DMA_BUF_IOCTL_PHYS: DMA buffer is not contiguous\n");
 			dma_buf_unmap_attachment(attachment, sgt,
 					DMA_BIDIRECTIONAL);
 		}
