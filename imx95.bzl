@@ -489,6 +489,14 @@ _IMX95_MODULES_CHARGER_LIST = _IMX95_VENDOR_RAMDISK_MODULES
 def define_imx95():
     """Define Bazel targets for i.MX 95 kernel build."""
 
+    # ContextHub (CHRE) rpmsg module, conditionally appended to vendor_dlkm
+    # module list / load order. Empty unless --//kernel_imx:enable_contexthub
+    # is set, so the default image neither contains nor loads it.
+    chre_vendor_dlkm = select({
+        "//kernel_imx:contexthub_enabled": ["imx_rpmsg_chre.ko"],
+        "//conditions:default": [],
+    })
+
     # ==========================================================================
     # Module list files for initramfs and vendor_dlkm
     # ==========================================================================
@@ -535,7 +543,7 @@ def define_imx95():
     write_file(
         name = "imx95_vendor_dlkm_modules_list",
         out = "imx95_vendor_dlkm_modules.txt",
-        content = [m.split("/")[-1] for m in _IMX95_RECOVERY_ADDITION_MODULES + _IMX95_VENDOR_DLKM_MODULES + _IMX95_MALI_GPU_MODULES] + _IMX95_EXT_VENDOR_DLKM_MODULES + [""],
+        content = [m.split("/")[-1] for m in _IMX95_RECOVERY_ADDITION_MODULES + _IMX95_VENDOR_DLKM_MODULES + _IMX95_MALI_GPU_MODULES] + _IMX95_EXT_VENDOR_DLKM_MODULES + chre_vendor_dlkm + [""],
     )
 
     # Explicit module load order for vendor_dlkm
@@ -543,21 +551,21 @@ def define_imx95():
     write_file(
         name = "imx95_vendor_dlkm_modules_load_order",
         out = "imx95_vendor_dlkm_modules.load",
-        content = [m.split("/")[-1] for m in _IMX95_RECOVERY_ADDITION_MODULES + _IMX95_VENDOR_DLKM_MODULES + _IMX95_MALI_GPU_MODULES] + _IMX95_EXT_VENDOR_DLKM_MODULES + [""],
+        content = [m.split("/")[-1] for m in _IMX95_RECOVERY_ADDITION_MODULES + _IMX95_VENDOR_DLKM_MODULES + _IMX95_MALI_GPU_MODULES] + _IMX95_EXT_VENDOR_DLKM_MODULES + chre_vendor_dlkm + [""],
     )
 
     # Modules list for vendor_dlkm (mesa GPU mode)
     write_file(
         name = "imx95_mesa_vendor_dlkm_modules_list",
         out = "imx95_mesa_vendor_dlkm_modules.txt",
-        content = [m.split("/")[-1] for m in _IMX95_RECOVERY_ADDITION_MODULES + _IMX95_VENDOR_DLKM_MODULES + _IMX95_MESA_GPU_MODULES] + _IMX95_EXT_VENDOR_DLKM_MODULES + [""],
+        content = [m.split("/")[-1] for m in _IMX95_RECOVERY_ADDITION_MODULES + _IMX95_VENDOR_DLKM_MODULES + _IMX95_MESA_GPU_MODULES] + _IMX95_EXT_VENDOR_DLKM_MODULES + chre_vendor_dlkm + [""],
     )
 
     # Explicit module load order for vendor_dlkm (mesa GPU mode)
     write_file(
         name = "imx95_mesa_vendor_dlkm_modules_load_order",
         out = "imx95_mesa_vendor_dlkm_modules.load",
-        content = [m.split("/")[-1] for m in _IMX95_RECOVERY_ADDITION_MODULES + _IMX95_VENDOR_DLKM_MODULES + _IMX95_MESA_GPU_MODULES] + _IMX95_EXT_VENDOR_DLKM_MODULES + [""],
+        content = [m.split("/")[-1] for m in _IMX95_RECOVERY_ADDITION_MODULES + _IMX95_VENDOR_DLKM_MODULES + _IMX95_MESA_GPU_MODULES] + _IMX95_EXT_VENDOR_DLKM_MODULES + chre_vendor_dlkm + [""],
     )
 
     # ==========================================================================

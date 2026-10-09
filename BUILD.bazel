@@ -2,7 +2,7 @@
 # Copyright (C) 2021 The Android Open Source Project
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
-load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "string_flag")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_devicetree//devicetree:devicetree_library.bzl", "devicetree_library")
@@ -465,6 +465,25 @@ kernel_compile_commands(
 string_flag(
     name = "kernel_kythe_corpus",
     build_setting_default = "",
+    visibility = ["//visibility:public"],
+)
+
+# ContextHub (CHRE) build flag.
+# When enabled (--//kernel_imx:enable_contexthub), the CHRE rpmsg transport
+# module (imx_rpmsg_chre.ko) is included in vendor_dlkm AND its modules.load,
+# so it is auto-loaded at boot. Disabled by default: the module is excluded
+# from the default image. Pass `ENABLE_CONTEXTHUB=true` to imx-make.sh to turn
+# it on (imx-make.sh translates that into the Bazel flag below).
+bool_flag(
+    name = "enable_contexthub",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "contexthub_enabled",
+    # bool_flag stringifies to Starlark bool repr: "True"/"False" (capitalized).
+    flag_values = {":enable_contexthub": "True"},
     visibility = ["//visibility:public"],
 )
 
