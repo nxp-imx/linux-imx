@@ -87,6 +87,11 @@ struct se_if_node_info {
 	u8 *pool_name;
 	uint32_t mu_buff_size;
 	bool reserved_dma_ranges;
+	/*
+	 * Interfaces driven only from within the kernel set this, so that no
+	 * character device is registered for them.
+	 */
+	bool no_misc_dev;
 	int (*start_rng)(struct se_if_priv *priv);
 	int (*init_trng)(struct se_if_priv *priv);
 	int (*se_if_early_init)(struct se_if_priv *priv);
@@ -176,7 +181,7 @@ static struct se_if_node_info_list imx93_info = {
 };
 
 static struct se_if_node_info_list imx95_info = {
-	.num_mu = 6,
+	.num_mu = 7,
 	.soc_id = SOC_ID_OF_IMX95,
 	.soc_register = false,
 	.se_fetch_soc_info = ele_fetch_soc_info,
@@ -289,11 +294,36 @@ static struct se_if_node_info_list imx95_info = {
 			.se_if_early_init = v2x_early_init,
 			.se_if_late_init = NULL,
 			},
+			{
+			/*
+			 * The crypto engine shares its message unit with
+			 * Prime-SHE, so it carries the same tags. Only one of
+			 * the two can be enabled at a time. Driven from the
+			 * crypto API alone, hence no character device.
+			 */
+			.se_if_id = 6,
+			.mu_buff_size = 0,
+			.if_defs = {
+				.se_if_type = SE_TYPE_ID_PFCE,
+				.se_instance_id = 0,
+				.cmd_tag = 0x1b,
+				.rsp_tag = 0xe1,
+				.success_tag = ELE_SUCCESS_IND,
+				.base_api_ver = MESSAGING_VERSION_2,
+				.fw_api_ver = MESSAGING_VERSION_2,
+			},
+			.no_misc_dev = true,
+			.reserved_dma_ranges = false,
+			.start_rng = NULL,
+			.init_trng = NULL,
+			.se_if_early_init = v2x_early_init,
+			.se_if_late_init = NULL,
+			},
 	},
 };
 
 static struct se_if_node_info_list imx94_info = {
-	.num_mu = 7,
+	.num_mu = 8,
 	.soc_id = SOC_ID_OF_IMX94,
 	.soc_register = false,
 	.se_fetch_soc_info = ele_fetch_soc_info,
@@ -418,6 +448,31 @@ static struct se_if_node_info_list imx94_info = {
 				.base_api_ver = MESSAGING_VERSION_2,
 				.fw_api_ver = MESSAGING_VERSION_2,
 			},
+			.reserved_dma_ranges = false,
+			.start_rng = NULL,
+			.init_trng = NULL,
+			.se_if_early_init = v2x_early_init,
+			.se_if_late_init = NULL,
+			},
+			{
+			/*
+			 * The crypto engine shares its message unit with
+			 * Prime-SHE, so it carries the same tags. Only one of
+			 * the two can be enabled at a time. Driven from the
+			 * crypto API alone, hence no character device.
+			 */
+			.se_if_id = 7,
+			.mu_buff_size = 0,
+			.if_defs = {
+				.se_if_type = SE_TYPE_ID_PFCE,
+				.se_instance_id = 0,
+				.cmd_tag = 0x1b,
+				.rsp_tag = 0xe5,
+				.success_tag = ELE_SUCCESS_IND,
+				.base_api_ver = MESSAGING_VERSION_2,
+				.fw_api_ver = MESSAGING_VERSION_2,
+			},
+			.no_misc_dev = true,
 			.reserved_dma_ranges = false,
 			.start_rng = NULL,
 			.init_trng = NULL,
@@ -639,6 +694,7 @@ char *get_se_if_name(u8 se_if_id)
 	case SE_TYPE_ID_V2X_SHE: return SE_TYPE_STR_V2X_SHE;
 	case SE_TYPE_ID_V2X_SV: return SE_TYPE_STR_V2X_SV;
 	case SE_TYPE_ID_V2X_SG: return SE_TYPE_STR_V2X_SG;
+	case SE_TYPE_ID_PFCE: return SE_TYPE_STR_PFCE;
 	}
 
 	return NULL;
@@ -1516,6 +1572,15 @@ static int init_device_context(struct se_if_priv *priv, int ch_id,
 
 		return ret;
 	}
+
+	/*
+	 * Interfaces driven only from within the kernel pass no file
+	 * operations. They still need the context to exchange messages
+	 * through, but no character device, so that they are not reachable
+	 * from user space.
+	 */
+	if (!se_if_fops)
+		return ret;
 
 	/* Only for ch_id = 0:
 	 * - register the misc device.
@@ -2612,7 +2677,8 @@ static int se_if_probe(struct platform_device *pdev)
 		}
 	}
 
-	ret = init_device_context(priv, 0, &priv->priv_dev_ctx, &se_if_fops);
+	ret = init_device_context(priv, 0, &priv->priv_dev_ctx,
+				  info->no_misc_dev ? NULL : &se_if_fops);
 	if (ret) {
 		dev_err(dev,
 			"Failed[0x%x] to create device contexts.\n",

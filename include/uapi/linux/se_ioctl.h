@@ -20,6 +20,7 @@
 #define SE_TYPE_STR_V2X_SG		"v2x_sg"
 #define SE_TYPE_STR_V2X_SHE		"v2x_she"
 #define SE_TYPE_STR_V2X_DBG		"v2x_dbg"
+#define SE_TYPE_STR_PFCE		"pfce"
 
 #define SE_TYPE_ID_UNKWN		0x0
 #define SE_TYPE_ID_DBG			0x1
@@ -29,6 +30,7 @@
 #define SE_TYPE_ID_V2X_SHE		0x5
 #define SE_TYPE_ID_V2X_SV		0x6
 #define SE_TYPE_ID_V2X_SG		0x7
+#define SE_TYPE_ID_PFCE			0x8
 
 /* IOCTL definitions. */
 
