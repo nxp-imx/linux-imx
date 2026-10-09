@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * NXP PFCE (PRIME Fast Crypto Engine) - firmware message protocol
+ *
+ * Builds the messages the engine understands and interprets the responses.
+ * They are exchanged over the transport the secure enclave interfaces share,
+ * so the engine carries no transport of its own.
+ *
+ * Copyright 2026 NXP
+ */
+
+#include <linux/errno.h>
+#include <linux/export.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <uapi/linux/se_ioctl.h>
+
+#include "ele_common.h"
+#include "pfce_msg.h"
+#include "se_ctrl.h"
+
+/* Load-key request. The key is followed by a checksum word. */
+struct pfce_load_key_req {
+	struct se_msg_hdr hdr;
+	u8 keyslot;
+	u8 keylen;
+	u8 rfu[2];
+	u32 key[PFCE_MSG_MAX_WORD - 2U];
+} __packed;
+
+/*
+ * Exchange one message. The response status is reported separately from the
+ * transport result, so a caller can tell a firmware refusal from a failure to
+ * reach it.
+ */
+static int pfce_msg_send_rcv(struct se_if_priv *priv, void *tx_msg,
+			     int tx_msg_sz, struct se_api_msg *rx_msg,
+			     int exp_rx_msg_sz)
+{
+	int ret;
+
+	ret = ele_msg_send_rcv(priv->priv_dev_ctx, tx_msg, tx_msg_sz,
+			       rx_msg, exp_rx_msg_sz);
+
+	return ret < 0 ? ret : 0;
+}
+
+/**
+ * pfce_msg_service_open - open the firmware service
+ * @se_data: handle for the secure-enclave interface to exchange messages on
+ *
+ * May sleep. Returns 0 on success or a negative errno.
+ */
+int pfce_msg_service_open(void *se_data)
+{
+	struct se_if_priv *priv = se_data;
+	struct se_msg_hdr hdr = {};
+	u32 rsp;
+	int ret;
+
+	if (!priv)
+		return -EINVAL;
+
+	struct se_api_msg *rx_msg __free(kfree) = kzalloc(PFCE_SERVICE_OPEN_RSP_SZ, GFP_KERNEL);
+	if (!rx_msg)
+		return -ENOMEM;
+
+	se_fill_cmd_msg_hdr(priv, &hdr, PFCE_SERVICE_OPEN_REQ,
+			    PFCE_SERVICE_OPEN_REQ_SZ, true);
+
+	ret = pfce_msg_send_rcv(priv, &hdr, PFCE_SERVICE_OPEN_REQ_SZ, rx_msg,
+				PFCE_SERVICE_OPEN_RSP_SZ);
+	if (ret)
+		return ret;
+
+	rsp = rx_msg->data[0];
+
+	/*
+	 * A session left open by a previous driver instance is reusable, so
+	 * treat "already open" as success. Tested before the response is
+	 * validated, because the validator reports any unexpected status as a
+	 * firmware failure and this one is routine.
+	 */
+	if ((rsp & 0xffff) == PFCE_STATUS_ALREADY_OPEN)
+		return 0;
+
+	ret = se_val_rsp_hdr_n_status(priv, rx_msg,
+				      PFCE_SERVICE_OPEN_REQ, PFCE_SERVICE_OPEN_RSP_SZ, true);
+	if (ret) {
+		dev_err(priv->dev, "failed to open service: status 0x%x\n", rsp);
+		return -EIO;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(pfce_msg_service_open);
+
+/**
+ * pfce_msg_service_close - close the firmware service
+ * @se_data: handle for the secure-enclave interface to exchange messages on
+ *
+ * May sleep.
+ */
+void pfce_msg_service_close(void *se_data)
+{
+	struct se_if_priv *priv = se_data;
+	struct se_msg_hdr hdr = {};
+	int ret;
+
+	if (!priv)
+		return;
+
+	struct se_api_msg *rx_msg __free(kfree) = kzalloc(PFCE_SERVICE_CLOSE_RSP_SZ, GFP_KERNEL);
+	if (!rx_msg)
+		return;
+
+	se_fill_cmd_msg_hdr(priv, &hdr, PFCE_SERVICE_CLOSE_REQ,
+			    PFCE_SERVICE_CLOSE_REQ_SZ, true);
+
+	/*
+	 * Only called while tearing the device down, so there is nothing left
+	 * to recover; report the failure and carry on.
+	 */
+	ret = pfce_msg_send_rcv(priv, &hdr, PFCE_SERVICE_CLOSE_REQ_SZ, rx_msg,
+				PFCE_SERVICE_CLOSE_RSP_SZ);
+	if (ret)
+		dev_err(priv->dev, "failed to close service: %d\n", ret);
+
+	ret = se_val_rsp_hdr_n_status(priv, rx_msg,
+				      PFCE_SERVICE_CLOSE_REQ, PFCE_SERVICE_CLOSE_RSP_SZ, true);
+	if (ret)
+		dev_err(priv->dev, "failed to close service: %d\n", ret);
+}
+EXPORT_SYMBOL_GPL(pfce_msg_service_close);
+
+/**
+ * pfce_msg_get_info - query firmware version and engine FIFO depth
+ * @se_data: handle for the secure-enclave interface to exchange messages on
+ * @info: filled in on success
+ *
+ * May sleep. Returns 0 on success or a negative errno.
+ */
+int pfce_msg_get_info(void *se_data, struct pfce_fw_info *info)
+{
+	struct se_if_priv *priv = se_data;
+	struct se_msg_hdr hdr = {};
+	u32 ver;
+	int ret;
+
+	if (!priv)
+		return -EINVAL;
+
+	struct se_api_msg *rx_msg __free(kfree) = kzalloc(PFCE_GET_INFO_RSP_SZ, GFP_KERNEL);
+	if (!rx_msg)
+		return -ENOMEM;
+
+	se_fill_cmd_msg_hdr(priv, &hdr, PFCE_GET_INFO_REQ,
+			    PFCE_GET_INFO_REQ_SZ, true);
+
+	ret = pfce_msg_send_rcv(priv, &hdr, PFCE_GET_INFO_REQ_SZ, rx_msg,
+				PFCE_GET_INFO_RSP_SZ);
+	if (ret)
+		return ret;
+
+	ret = se_val_rsp_hdr_n_status(priv, rx_msg,
+				      PFCE_GET_INFO_REQ, PFCE_GET_INFO_RSP_SZ, true);
+	if (ret) {
+		dev_err(priv->dev, "failed to query info: status 0x%x\n",
+			ret);
+		return -EIO;
+	}
+
+	/* data[1]: [23:16] major, [15:8] minor, [7:0] patch. */
+	ver = rx_msg->data[1];
+	info->version_major = (ver >> 16) & 0xff;
+	info->version_minor = (ver >> 8) & 0xff;
+	info->version_patch = ver & 0xff;
+
+	info->fifo_entries = rx_msg->data[2];
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(pfce_msg_get_info);
+
+/**
+ * pfce_msg_load_key - install an AES key in an engine key slot
+ * @se_data: handle for the secure-enclave interface to exchange messages on
+ * @keyslot: slot to load into
+ * @key: key material
+ * @keylen: length of @key in bytes
+ *
+ * The key is held by the engine; requests refer to it by slot number only.
+ * May sleep. Returns 0 on success or a negative errno.
+ */
+int pfce_msg_load_key(void *se_data, u32 keyslot, const u8 *key,
+		      unsigned int keylen)
+{
+	struct se_if_priv *priv = se_data;
+	struct pfce_load_key_req req = {};
+	int ret;
+
+	if (!priv)
+		return -EINVAL;
+
+	/*
+	 * The response is a header and a status word only, so it never carries
+	 * key material and does not need to be wiped before it is freed. Only
+	 * the request, which holds the key, is zeroed below.
+	 */
+	struct se_api_msg *rx_msg __free(kfree) = kzalloc(PFCE_LOAD_AES_KEY_RSP_SZ,
+							  GFP_KERNEL);
+	if (!rx_msg)
+		return -ENOMEM;
+
+	se_fill_cmd_msg_hdr(priv, &req.hdr, PFCE_LOAD_AES_KEY_REQ,
+			    PFCE_LOAD_AES_KEY_REQ_SZ, true);
+	req.keyslot = keyslot;
+	req.keylen = keylen;
+	memcpy(req.key, key, keylen);
+
+	/* The checksum occupies the last word of the request. */
+	req.key[8] = se_add_msg_crc((u32 *)&req, PFCE_LOAD_AES_KEY_REQ_SZ);
+
+	ret = pfce_msg_send_rcv(priv, &req, PFCE_LOAD_AES_KEY_REQ_SZ, rx_msg,
+				PFCE_LOAD_AES_KEY_RSP_SZ);
+	if (ret)
+		goto out;
+
+	ret = se_val_rsp_hdr_n_status(priv, rx_msg,
+				      PFCE_LOAD_AES_KEY_REQ, PFCE_LOAD_AES_KEY_RSP_SZ, true);
+	if (ret)
+		dev_err(priv->dev, "failed to load key: status 0x%x\n", ret);
+
+out:
+	memzero_explicit(&req, sizeof(req));
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pfce_msg_load_key);
+
+/**
+ * pfce_msg_push - hand the packed descriptors to the engine
+ * @se_data: handle for the secure-enclave interface to exchange messages on
+ * @mask: bitmask of packed slots, bit0 is the first slot
+ * @last_id: on success, the id firmware gave the last request in the batch
+ *
+ * Returns once firmware has taken the descriptors into its request FIFO, which
+ * is well before they complete. May sleep. Returns 0 on success or a negative
+ * errno.
+ */
+int pfce_msg_push(void *se_data, u8 mask, u32 *last_id)
+{
+	u32 data[PFCE_PUSH_RSP_SZ >> 2] = {0};
+	struct se_if_priv *priv = se_data;
+	struct se_msg_hdr hdr = {};
+	struct se_api_msg *rx_msg;
+	int ret;
+
+	if (!priv)
+		return -EINVAL;
+
+	rx_msg = (struct se_api_msg *)data;
+	se_fill_cmd_msg_hdr(priv, &hdr, PFCE_PUSH_REQ(mask),
+			    PFCE_PUSH_REQ_SZ, true);
+
+	ret = pfce_msg_send_rcv(priv, &hdr, PFCE_PUSH_REQ_SZ, rx_msg,
+				PFCE_PUSH_RSP_SZ);
+	if (ret)
+		return ret;
+
+	ret = se_val_rsp_hdr_n_status(priv, rx_msg,
+				      PFCE_PUSH_REQ(mask), PFCE_PUSH_RSP_SZ, true);
+	if (ret) {
+		dev_err(priv->dev, "failed to push batch: status 0x%x\n", ret);
+		return -EIO;
+	}
+
+	/*
+	 * Success means the batch is queued in the engine and the packing area
+	 * can be reused; it does not mean the requests have completed.
+	 */
+	if (last_id)
+		*last_id = rx_msg->data[1];
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(pfce_msg_push);

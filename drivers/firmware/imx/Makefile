@@ -8,5 +8,8 @@ sec_enclave-objs		= se_ctrl.o ele_common.o ele_base_msg.o se_msg_sqfl_ctrl.o ele
 ifdef CONFIG_IMX_ELE_TRNG
 sec_enclave-objs		+= ele_trng.o
 endif
+ifneq ($(CONFIG_CRYPTO_DEV_PFCE),)
+sec_enclave-objs		+= pfce_msg.o
+endif
 obj-${CONFIG_IMX_SEC_ENCLAVE}	+= sec_enclave.o
 obj-$(CONFIG_IMX_DISPMU)	+= disp-mu.o
