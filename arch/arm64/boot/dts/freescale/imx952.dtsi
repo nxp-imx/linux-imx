@@ -1550,17 +1550,16 @@
 			compatible = "fsl,imx95-mu-v2x";
 			reg = <0x0 0x47300000 0x0 0x10000>;
 			interrupts = <GIC_SPI 27 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "tx", "rx";
 			#mbox-cells = <2>;
 		};
 
 		v2x_mu2: mailbox@47320000 {
 			compatible = "fsl,imx952-mu-prime";
 			reg = <0x0 0x47320000 0x0 0x10000>,
+			      <0x0 0x47328000 0x0 0x100>,
 			      <0x0 0x42C80000 0x0 0x200>;
-			reg-names = "prime", "atu";
+			reg-names = "prime", "mubuf", "atu";
 			interrupts = <GIC_SPI 254 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "tx", "rx";
 			#mbox-cells = <2>;
 		};
 
@@ -1568,7 +1567,6 @@
 			compatible = "fsl,imx95-mu-v2x";
 			reg = <0x0 0x47330000 0x0 0x10000>;
 			interrupts = <GIC_SPI 28 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "tx", "rx";
 			#mbox-cells = <2>;
 		};
 
@@ -1576,7 +1574,6 @@
 			compatible = "fsl,imx95-mu-v2x";
 			reg = <0x0 0x47340000 0x0 0x10000>;
 			interrupts = <GIC_SPI 239 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "tx", "rx";
 			#mbox-cells = <2>;
 		};
 
@@ -1584,7 +1581,6 @@
 			compatible = "fsl,imx95-mu-v2x";
 			reg = <0x0 0x47350000 0x0 0x10000>;
 			interrupts = <GIC_SPI 255 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "tx", "rx";
 			#mbox-cells = <2>;
 		};
 
