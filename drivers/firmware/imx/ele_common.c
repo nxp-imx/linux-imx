@@ -182,11 +182,21 @@ int ele_msg_send_rcv(struct se_if_device_ctx *dev_ctx,
 	err = ele_msg_rcv(dev_ctx, &priv->waiting_rsp_clbk_hdl);
 
 	if (priv->waiting_rsp_clbk_hdl.signal_rcvd) {
-		err = -EINTR;
 		priv->waiting_rsp_clbk_hdl.signal_rcvd = false;
-		dev_err(priv->dev,
-			"%s: Err[0x%x]:Interrupted by signal.\n",
-			dev_ctx->devname, err);
+		/*
+		 * The crypto engine stages its descriptors in the buffer
+		 * region before asking firmware to take them, so reporting an
+		 * exchange as interrupted would leave them there with nothing
+		 * to retire them. A signal that arrived while waiting is
+		 * noted and dropped: the response was still received, and a
+		 * firmware that never answers is caught by the timeout.
+		 */
+		if (priv->if_defs->se_if_type != SE_TYPE_ID_PFCE) {
+			err = -EINTR;
+			dev_err(priv->dev,
+				"%s: Err[0x%x]:Interrupted by signal.\n",
+				dev_ctx->devname, err);
+		}
 	}
 
 	/* Capture response timer */
