@@ -4,33 +4,118 @@
  *
  * PFCE is the symmetric-crypto accelerator in the Edgelock Accelerator (Prime)
  * subsystem of the i.MX94 onwards family. It is not memory mapped to the host:
- * request descriptors are written into the buffer region of a Messaging Unit
- * and the control messages that drive the engine are exchanged by the
- * secure-enclave interface which owns that unit.
+ * the driver reaches it through a Messaging Unit, where control commands are
+ * exchanged as messages and request descriptors are written into the shared
+ * MU message buffer.
  *
  * Copyright 2026 NXP
  */
 
+#include <crypto/aes.h>
+#include <crypto/engine.h>
+#include <crypto/internal/skcipher.h>
+#include <crypto/scatterwalk.h>
+#include <linux/array_size.h>
+#include <linux/completion.h>
 #include <linux/device.h>
+#include <linux/dma-mapping.h>
 #include <linux/errno.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 
 #include <linux/firmware/imx/se_api.h>
 
 #include "pfce_msg.h"
 #include "pfce_mu.h"
 
+/*
+ * Priority of the offloaded algorithm. Above the generic software
+ * implementations so it is selected by default, while leaving room for an
+ * accelerator that is closer to the CPU.
+ */
+#define PFCE_CRYPT_PRIORITY	400
+
+/*
+ * Crypto Engine's maximum queue length for Prime-FCE.
+ */
+#define CRYPTO_ENGINE_MAX_QLEN	10
+
+/*
+ * Largest payload handed to the engine in one request. Requests above this are
+ * run on the software fallback instead.
+ */
+#define PFCE_MAX_BUFFER_SIZE	(16 * 1024)
+
+/*
+ * How long to wait for the engine to finish a request. Generous: it only has to
+ * be longer than the worst-case time for a full payload.
+ */
+#define PFCE_REQ_TIMEOUT_MS	1000
+
+/*
+ * Depth of the software request ring. Deep enough to absorb a burst from a
+ * producer like dm-crypt without pushing back on it.
+ */
+#define PFCE_SW_FIFO_DEPTH	512
+
+struct pfce_skcipher_alg;
+
+/* State of a software ring slot. */
+enum pfce_sr_state {
+	SR_FREE = 0,	/* unused */
+	SR_QUEUED,	/* mapped and waiting to be pushed */
+	SR_INFLIGHT,	/* pushed, waiting for the engine to finish it */
+};
+
+/**
+ * struct pfce_sw_req - one request in the software ring
+ * @req: request being served
+ * @state: where the request is in the pipeline
+ * @encrypt: direction of the request
+ * @key_slot: engine key slot to use
+ * @src_dma: DMA address of the input buffer
+ * @dst_dma: DMA address of the output buffer
+ * @src_nents: segment count returned when mapping the input
+ * @dst_nents: segment count returned when mapping the output
+ * @status_buf: status buffer firmware writes on failure
+ * @status_buf_dma: DMA address of @status_buf
+ *
+ * Each slot owns its status buffer, so slots do not have to be recycled in
+ * lockstep with the engine.
+ */
+struct pfce_sw_req {
+	struct skcipher_request *req;
+	enum pfce_sr_state state;
+	bool encrypt;
+	u8 key_slot;
+
+	dma_addr_t src_dma;
+	dma_addr_t dst_dma;
+	int src_nents;
+	int dst_nents;
+
+	struct pfce_status_buf *status_buf;
+	dma_addr_t status_buf_dma;
+};
+
 /**
  * struct pfce_dev - per-device state
  * @dev: backing platform device
- * @transport: MU transport and the enclave interface carrying the commands
+ * @engine: crypto engine serialising requests
+ * @transport: MU transport and firmware protocol contexts
  * @hw_fifo_depth: depth of the engine internal request FIFO
+ * @done: signalled by the doorbell when the pushed request finishes
+ * @sw_ring: software request ring
+ * @consumer: single-threaded worker draining the ring
+ * @next_keyslot: next engine key slot to hand out
+ * @lock: protects the ring indices and @next_keyslot
  */
 struct pfce_dev {
 	struct device *dev;
+	struct crypto_engine *engine;
 
 	struct {
 		struct pfce_mu_ctx mu;
@@ -44,7 +129,508 @@ struct pfce_dev {
 	} transport;
 
 	u32 hw_fifo_depth;
+
+	struct completion done;
+
+	struct {
+		struct pfce_sw_req *slot;
+		u32 head;	/* where the producer adds */
+		u32 tail;	/* where the consumer takes */
+		u32 count;	/* queued, not yet pushed */
+	} sw_ring;
+
+	struct {
+		struct workqueue_struct *wq;
+		struct work_struct work;
+	} consumer;
+
+	u32 next_keyslot;
+	spinlock_t lock;	/* protects sw_ring indices and next_keyslot */
 };
+
+/**
+ * struct pfce_cipher_ctx - per-transform state
+ * @pfce: device the transform is bound to
+ * @fallback: software skcipher used for requests the engine cannot take
+ * @chain_mode: chaining mode this transform implements
+ * @key_slot: engine key slot holding this transform's key
+ * @key_loaded: true once a key has been installed in @key_slot
+ */
+struct pfce_cipher_ctx {
+	struct pfce_dev *pfce;
+	struct crypto_skcipher *fallback;
+	enum pfce_aes_chain_mode chain_mode;
+	u8 key_slot;
+	bool key_loaded;
+};
+
+/**
+ * struct pfce_cipher_req_ctx - per-request state
+ * @fallback_req: request used when running on @fallback
+ * @use_fallback: true when this request must not be offloaded
+ * @encrypt: direction of the request
+ *
+ * @fallback_req must stay last: the transform reserves extra room behind it for
+ * the fallback's own request context.
+ */
+struct pfce_cipher_req_ctx {
+	bool use_fallback;
+	bool encrypt;
+	struct skcipher_request fallback_req;
+};
+
+/**
+ * struct pfce_skcipher_alg - one skcipher this driver can offer
+ * @skcipher: algorithm handed to the crypto engine
+ * @chain_mode: chaining mode its descriptors are built in
+ * @pfce: device the algorithm runs on
+ * @registered: true once the algorithm is live in /proc/crypto
+ *
+ * A transform reaches both @chain_mode and @pfce through the algorithm it was
+ * created from, so neither has to be recovered from the algorithm name.
+ *
+ * @registered is what teardown walks, so an algorithm the device could not
+ * offer is skipped rather than unregistered. It is per entry rather than a
+ * count because the entries are filtered independently: a gap in the middle
+ * of the table is normal.
+ */
+struct pfce_skcipher_alg {
+	struct skcipher_engine_alg skcipher;
+	enum pfce_aes_chain_mode chain_mode;
+	struct pfce_dev *pfce;
+	bool registered;
+};
+
+/* Finalise a request from the crypto engine thread. */
+static void pfce_finalize(struct crypto_engine *engine,
+			  struct skcipher_request *req, int err)
+{
+	local_bh_disable();
+	crypto_finalize_skcipher_request(engine, req, err);
+	local_bh_enable();
+}
+
+/*
+ * Completion doorbell, raised once the engine has finished a request that asked
+ * for it. Runs in hard interrupt context.
+ */
+static void pfce_doorbell(void *data)
+{
+	struct pfce_dev *pfce = data;
+
+	complete(&pfce->done);
+}
+
+static int pfce_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
+			   unsigned int keylen)
+{
+	struct pfce_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
+	struct pfce_dev *pfce = ctx->pfce;
+	u32 slot;
+	int ret;
+
+	if (keylen != AES_KEYSIZE_128 && keylen != AES_KEYSIZE_192 &&
+	    keylen != AES_KEYSIZE_256)
+		return -EINVAL;
+
+	/*
+	 * Keep the fallback usable whatever happens to the engine key, so a
+	 * request can always be served.
+	 */
+	crypto_skcipher_clear_flags(ctx->fallback, CRYPTO_TFM_REQ_MASK);
+	crypto_skcipher_set_flags(ctx->fallback,
+				  crypto_skcipher_get_flags(tfm) &
+				  CRYPTO_TFM_REQ_MASK);
+	ret = crypto_skcipher_setkey(ctx->fallback, key, keylen);
+	if (ret)
+		return ret;
+
+	/*
+	 * A transform keeps its slot for its whole lifetime, so only allocate
+	 * one the first time a key is set.
+	 */
+	if (ctx->key_loaded) {
+		slot = ctx->key_slot;
+	} else {
+		guard(spinlock)(&pfce->lock);
+
+		if (pfce->next_keyslot >= PFCE_MAX_KEY_SLOTS) {
+			/*
+			 * Out of slots: the fallback is already keyed, so the
+			 * transform still works, just without offload.
+			 */
+			dev_dbg(pfce->dev, "no free key slot, using fallback\n");
+			return 0;
+		}
+		slot = pfce->next_keyslot++;
+	}
+
+	ret = pfce_msg_load_key(pfce->transport.se, slot, key, keylen);
+	if (ret) {
+		ctx->key_loaded = false;
+		return ret;
+	}
+
+	ctx->key_slot = slot;
+	ctx->key_loaded = true;
+
+	return 0;
+}
+
+/* Release the mappings a slot holds and return it to the ring. */
+static void pfce_release_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
+{
+	dma_unmap_sg(pfce->dev, sr->req->dst, sr->dst_nents, DMA_FROM_DEVICE);
+	dma_unmap_sg(pfce->dev, sr->req->src, sr->src_nents, DMA_TO_DEVICE);
+
+	/*
+	 * Marking the slot free is what allows the producer to claim it again,
+	 * so it has to happen under the lock the producer inspects it under, and
+	 * only once the mappings are gone.
+	 */
+	scoped_guard(spinlock_irqsave, &pfce->lock) {
+		sr->req = NULL;
+		sr->state = SR_FREE;
+	}
+}
+
+/*
+ * Push the request at the ring tail and wait for the engine to finish it.
+ * Returns false when the ring is empty.
+ */
+static bool pfce_push_one(struct pfce_dev *pfce)
+{
+	struct pfce_sw_req *sr;
+	int ret;
+
+	scoped_guard(spinlock_irqsave, &pfce->lock) {
+		if (!pfce->sw_ring.count)
+			return false;
+
+		sr = &pfce->sw_ring.slot[pfce->sw_ring.tail];
+
+		/*
+		 * The producer publishes a slot only once it is fully set up, so
+		 * a tail that is not queued yet means there is nothing to do.
+		 */
+		if (sr->state != SR_QUEUED)
+			return false;
+
+		sr->state = SR_INFLIGHT;
+		pfce->sw_ring.tail = (pfce->sw_ring.tail + 1) %
+				     PFCE_SW_FIFO_DEPTH;
+		pfce->sw_ring.count--;
+	}
+
+	reinit_completion(&pfce->done);
+
+	pfce_msg_aes_pack(&pfce->transport.mu, PFCE_AES_CHAIN_CBC, sr->encrypt,
+			  sr->key_slot, sr->req->iv, sr->src_dma, sr->dst_dma,
+			  sr->req->cryptlen, 0, PFCE_FLAG_POP_IRQ, sr->status_buf,
+			  sr->status_buf_dma);
+
+	ret = pfce_msg_push(pfce->transport.se, BIT(0), NULL);
+	if (ret)
+		goto out;
+
+	/*
+	 * The push only queued the request. Because it was packed asking for a
+	 * doorbell, wait for that doorbell before touching the output.
+	 */
+	if (!wait_for_completion_timeout(&pfce->done,
+					 msecs_to_jiffies(PFCE_REQ_TIMEOUT_MS))) {
+		dev_err(pfce->dev, "timed out waiting for completion\n");
+		ret = -ETIMEDOUT;
+		goto out;
+	}
+
+	/*
+	 * Firmware writes the status buffer only when a request fails, so
+	 * anything other than the preset success value is an error.
+	 */
+	if (sr->status_buf->status_code != PFCE_STATUS_SUCCESS) {
+		dev_err(pfce->dev, "request failed: status 0x%x\n",
+			sr->status_buf->status_code);
+		ret = -EIO;
+	}
+
+out:
+	pfce_finalize(pfce->engine, sr->req, ret);
+	pfce_release_slot(pfce, sr);
+
+	return true;
+}
+
+/*
+ * Drain the ring. Runs on an ordered workqueue, so there is only ever one
+ * instance of it, which makes it the sole consumer of the ring tail and of the
+ * MU packing area.
+ */
+static void pfce_consumer_work(struct work_struct *work)
+{
+	struct pfce_dev *pfce = container_of(work, struct pfce_dev,
+					     consumer.work);
+
+	while (pfce_push_one(pfce))
+		;
+}
+
+/*
+ * Hand a request to the consumer. Runs in the crypto engine thread; it maps the
+ * request, puts it in the ring and returns without waiting for the engine.
+ */
+static int pfce_skcipher_do_one_req(struct crypto_engine *engine, void *areq)
+{
+	struct skcipher_request *req = skcipher_request_cast(areq);
+	struct crypto_skcipher *tfm = crypto_skcipher_reqtfm(req);
+	struct pfce_cipher_req_ctx *rctx = skcipher_request_ctx(req);
+	struct pfce_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
+	struct pfce_dev *pfce = ctx->pfce;
+	struct pfce_sw_req *sr;
+	int ret;
+
+	if (rctx->use_fallback) {
+		skcipher_request_set_tfm(&rctx->fallback_req, ctx->fallback);
+		skcipher_request_set_callback(&rctx->fallback_req,
+					      req->base.flags, NULL, NULL);
+		skcipher_request_set_crypt(&rctx->fallback_req, req->src,
+					   req->dst, req->cryptlen, req->iv);
+
+		ret = rctx->encrypt ?
+		      crypto_skcipher_encrypt(&rctx->fallback_req) :
+		      crypto_skcipher_decrypt(&rctx->fallback_req);
+
+		pfce_finalize(engine, req, ret);
+		return 0;
+	}
+
+	/* Claim a slot. */
+	scoped_guard(spinlock_irqsave, &pfce->lock) {
+		sr = &pfce->sw_ring.slot[pfce->sw_ring.head];
+
+		/*
+		 * A slot stays claimed until its request has completed, which is
+		 * after the consumer has already dropped it from the queued
+		 * count. The state is therefore what says whether the slot is
+		 * really available, and the count only bounds how far ahead the
+		 * producer may run.
+		 */
+		if (pfce->sw_ring.count >= PFCE_SW_FIFO_DEPTH ||
+		    sr->state != SR_FREE) {
+			/*
+			 * No slot free. Returning -ENOSPC makes the crypto
+			 * engine put the request back at the head of its queue
+			 * and retry it, which preserves order. Kick the consumer
+			 * as well, so progress does not depend on another
+			 * request arriving.
+			 */
+			queue_work(pfce->consumer.wq, &pfce->consumer.work);
+			return -ENOSPC;
+		}
+
+		sr->req = req;
+		sr->encrypt = rctx->encrypt;
+		sr->key_slot = ctx->key_slot;
+
+		pfce->sw_ring.head = (pfce->sw_ring.head + 1) %
+				     PFCE_SW_FIFO_DEPTH;
+		pfce->sw_ring.count++;
+	}
+
+	sr->src_nents = dma_map_sg(pfce->dev, req->src, sg_nents(req->src),
+				   DMA_TO_DEVICE);
+	if (!sr->src_nents) {
+		ret = -ENOMEM;
+		goto err_drop_slot;
+	}
+
+	sr->dst_nents = dma_map_sg(pfce->dev, req->dst, sg_nents(req->dst),
+				   DMA_FROM_DEVICE);
+	if (!sr->dst_nents) {
+		ret = -ENOMEM;
+		goto err_unmap_src;
+	}
+
+	sr->src_dma = sg_dma_address(req->src);
+	sr->dst_dma = sg_dma_address(req->dst);
+
+	/*
+	 * Publish the slot only now that it is fully described, so the consumer
+	 * never sees a half-built descriptor.
+	 */
+	scoped_guard(spinlock_irqsave, &pfce->lock)
+		sr->state = SR_QUEUED;
+
+	queue_work(pfce->consumer.wq, &pfce->consumer.work);
+
+	return 0;
+
+err_unmap_src:
+	dma_unmap_sg(pfce->dev, req->src, sr->src_nents, DMA_TO_DEVICE);
+err_drop_slot:
+	/*
+	 * The slot was never published, and this is still the most recently
+	 * claimed one, so it can simply be given back.
+	 */
+	scoped_guard(spinlock_irqsave, &pfce->lock) {
+		pfce->sw_ring.head = (pfce->sw_ring.head + PFCE_SW_FIFO_DEPTH - 1) %
+				     PFCE_SW_FIFO_DEPTH;
+		pfce->sw_ring.count--;
+		sr->req = NULL;
+		sr->state = SR_FREE;
+	}
+
+	pfce_finalize(engine, req, ret);
+
+	return 0;
+}
+
+static int pfce_skcipher_crypt(struct skcipher_request *req, bool encrypt)
+{
+	struct crypto_skcipher *tfm = crypto_skcipher_reqtfm(req);
+	struct pfce_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
+	struct pfce_cipher_req_ctx *rctx = skcipher_request_ctx(req);
+
+	rctx->encrypt = encrypt;
+
+	/*
+	 * Fall back when the engine cannot serve the request: no key installed,
+	 * a length that is not a whole number of blocks, a payload beyond what
+	 * one descriptor can describe, or a scatterlist that is not a single
+	 * segment. A descriptor names one input and one output buffer, so a
+	 * fragmented list cannot be offloaded until bounce buffers exist.
+	 */
+	rctx->use_fallback = !ctx->key_loaded ||
+			     !IS_ALIGNED(req->cryptlen, AES_BLOCK_SIZE) ||
+			     req->cryptlen > PFCE_MAX_BUFFER_SIZE ||
+			     sg_nents(req->src) != 1 || sg_nents(req->dst) != 1;
+
+	return crypto_transfer_skcipher_request_to_engine(ctx->pfce->engine,
+							 req);
+}
+
+static int pfce_skcipher_encrypt(struct skcipher_request *req)
+{
+	return pfce_skcipher_crypt(req, true);
+}
+
+static int pfce_skcipher_decrypt(struct skcipher_request *req)
+{
+	return pfce_skcipher_crypt(req, false);
+}
+
+static int pfce_cra_init(struct crypto_skcipher *tfm)
+{
+	struct skcipher_alg *alg = crypto_skcipher_alg(tfm);
+	struct pfce_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
+	const char *name = crypto_tfm_alg_name(&tfm->base);
+	struct pfce_skcipher_alg *p_skc_alg;
+	struct skcipher_engine_alg *ealg;
+
+	ealg = container_of(alg, struct skcipher_engine_alg, base);
+	p_skc_alg = container_of(ealg, struct pfce_skcipher_alg, skcipher);
+	ctx->pfce = p_skc_alg->pfce;
+	ctx->chain_mode = p_skc_alg->chain_mode;
+
+	ctx->fallback = crypto_alloc_skcipher(name, 0, CRYPTO_ALG_ASYNC |
+					      CRYPTO_ALG_NEED_FALLBACK);
+	if (IS_ERR(ctx->fallback))
+		return dev_err_probe(ctx->pfce->dev, PTR_ERR(ctx->fallback),
+				     "failed to allocate %s fallback\n", name);
+
+	crypto_skcipher_set_reqsize(tfm, sizeof(struct pfce_cipher_req_ctx) +
+				    crypto_skcipher_reqsize(ctx->fallback));
+
+	return 0;
+}
+
+static void pfce_cra_exit(struct crypto_skcipher *tfm)
+{
+	struct pfce_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
+
+	crypto_free_skcipher(ctx->fallback);
+}
+
+/*
+ * Algorithms this driver can offer. Only what distinguishes one entry from
+ * another is spelled out here; everything the entries share is filled in by
+ * pfce_skcipher_alg_init() at probe, so an entry cannot drift from the rest
+ * by forgetting a field.
+ */
+static struct pfce_skcipher_alg pfce_driver_algs[] = {
+	{
+		.skcipher.base = {
+			.base = {
+				.cra_name = "cbc(aes)",
+				.cra_driver_name = "cbc-aes-pfce",
+			},
+			.min_keysize = AES_MIN_KEY_SIZE,
+			.max_keysize = AES_MAX_KEY_SIZE,
+			.ivsize = AES_BLOCK_SIZE,
+		},
+		.chain_mode = PFCE_AES_CHAIN_CBC,
+	},
+};
+
+/*
+ * Fill in the parts of an algorithm that are the same for every entry. Split
+ * out from the table so the table says only what is specific to each
+ * algorithm, and so a new entry picks all of this up by construction.
+ */
+static void pfce_skcipher_alg_init(struct pfce_skcipher_alg *t_alg)
+{
+	struct skcipher_alg *alg = &t_alg->skcipher.base;
+
+	alg->base.cra_module = THIS_MODULE;
+	alg->base.cra_priority = PFCE_CRYPT_PRIORITY;
+	alg->base.cra_blocksize = AES_BLOCK_SIZE;
+	alg->base.cra_ctxsize = sizeof(struct pfce_cipher_ctx);
+	alg->base.cra_flags |= CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK;
+
+	alg->setkey = pfce_aes_setkey;
+	alg->encrypt = pfce_skcipher_encrypt;
+	alg->decrypt = pfce_skcipher_decrypt;
+	alg->init = pfce_cra_init;
+	alg->exit = pfce_cra_exit;
+
+	t_alg->skcipher.op.do_one_request = pfce_skcipher_do_one_req;
+}
+
+/*
+ * Allocate the ring and give every slot its own status buffer, so a slot can be
+ * reused as soon as its request is finished.
+ */
+static int pfce_alloc_sw_ring(struct pfce_dev *pfce)
+{
+	struct pfce_status_buf *status_buf;
+	dma_addr_t status_buf_dma;
+	u32 i;
+
+	pfce->sw_ring.slot = devm_kcalloc(pfce->dev, PFCE_SW_FIFO_DEPTH,
+					  sizeof(*pfce->sw_ring.slot),
+					  GFP_KERNEL);
+	if (!pfce->sw_ring.slot)
+		return -ENOMEM;
+
+	/*
+	 * One coherent allocation carved up across the slots: the buffers are
+	 * tiny, so allocating each one separately would waste a page apiece.
+	 */
+	status_buf = dmam_alloc_coherent(pfce->dev,
+					 PFCE_SW_FIFO_DEPTH *
+					 sizeof(*status_buf),
+					 &status_buf_dma, GFP_KERNEL);
+	if (!status_buf)
+		return -ENOMEM;
+
+	for (i = 0; i < PFCE_SW_FIFO_DEPTH; i++) {
+		pfce->sw_ring.slot[i].status_buf = &status_buf[i];
+		pfce->sw_ring.slot[i].status_buf_dma = status_buf_dma +
+						       i * sizeof(*status_buf);
+	}
+
+	return 0;
+}
 
 /*
  * Index of the crypto service in the secure-enclave interface table of each
@@ -100,6 +686,74 @@ static int pfce_resolve_se(struct pfce_dev *pfce)
 	return 0;
 }
 
+/*
+ * Unregister everything that was registered. Driven by the per-entry flag
+ * rather than by a count, so an entry the device could not offer is skipped
+ * instead of being unregistered.
+ */
+static void pfce_unregister_algs(void)
+{
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(pfce_driver_algs); i++) {
+		struct pfce_skcipher_alg *t_alg = &pfce_driver_algs[i];
+
+		if (!t_alg->registered)
+			continue;
+
+		crypto_engine_unregister_skcipher(&t_alg->skcipher);
+		t_alg->registered = false;
+	}
+}
+
+/*
+ * Offer every algorithm in the driver table that this device can serve.
+ *
+ * A single entry failing to register is not fatal: the rest are still worth
+ * offering, and the caller only fails the probe if nothing registered at all.
+ * That is what keeps one unsupported algorithm from costing the device its
+ * whole crypto service.
+ */
+static int pfce_register_algs(struct pfce_dev *pfce)
+{
+	bool registered = false;
+	int ret = 0;
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(pfce_driver_algs); i++) {
+		struct pfce_skcipher_alg *t_alg = &pfce_driver_algs[i];
+
+		t_alg->pfce = pfce;
+
+		pfce_skcipher_alg_init(t_alg);
+
+		ret = crypto_engine_register_skcipher(&t_alg->skcipher);
+		if (ret) {
+			dev_warn(pfce->dev, "%s registration failed: %d\n",
+				 t_alg->skcipher.base.base.cra_driver_name,
+				 ret);
+			continue;
+		}
+
+		t_alg->registered = true;
+		registered = true;
+	}
+
+	/*
+	 * Nothing to offer means the device is of no use, so fail rather than
+	 * probing successfully with an empty service. @ret holds the last
+	 * registration failure, but it is zero if the loop never ran, so it
+	 * cannot be returned on its own.
+	 */
+	if (!registered) {
+		pfce_unregister_algs();
+		return dev_err_probe(pfce->dev, ret ? : -ENODEV,
+				     "no algorithm could be registered\n");
+	}
+
+	return 0;
+}
+
 static int pfce_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -112,15 +766,35 @@ static int pfce_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	pfce->dev = dev;
+	spin_lock_init(&pfce->lock);
+	init_completion(&pfce->done);
+	INIT_WORK(&pfce->consumer.work, pfce_consumer_work);
 	platform_set_drvdata(pdev, pfce);
+
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to set DMA mask\n");
+
+	ret = pfce_alloc_sw_ring(pfce);
+	if (ret)
+		return ret;
+
+	/*
+	 * Ordered so that exactly one instance runs at a time: that alone makes
+	 * the worker the only consumer of the ring and of the MU packing area,
+	 * with no further serialisation needed.
+	 */
+	pfce->consumer.wq = alloc_ordered_workqueue("pfce", WQ_MEM_RECLAIM);
+	if (!pfce->consumer.wq)
+		return -ENOMEM;
 
 	ret = pfce_resolve_se(pfce);
 	if (ret)
-		return ret;
+		goto err_destroy_wq;
 
 	ret = pfce_mu_init(dev, &pfce->transport.mu);
 	if (ret)
-		return ret;
+		goto err_destroy_wq;
 
 	ret = pfce_msg_service_open(pfce->transport.se);
 	if (ret)
@@ -132,16 +806,39 @@ static int pfce_probe(struct platform_device *pdev)
 
 	pfce->hw_fifo_depth = fw_info.fifo_entries;
 
+	pfce_mu_set_doorbell(&pfce->transport.mu, pfce_doorbell, pfce);
+
+	pfce->engine = crypto_engine_alloc_init_and_set(dev, true, true,
+							CRYPTO_ENGINE_MAX_QLEN);
+	if (!pfce->engine) {
+		ret = -ENOMEM;
+		goto err_msg_cleanup;
+	}
+
+	ret = crypto_engine_start(pfce->engine);
+	if (ret)
+		goto err_engine_exit;
+
+	ret = pfce_register_algs(pfce);
+	if (ret)
+		goto err_engine_stop;
+
 	dev_info(dev, "firmware %u.%u.%u, request FIFO depth %u\n",
 		 fw_info.version_major, fw_info.version_minor,
 		 fw_info.version_patch, pfce->hw_fifo_depth);
 
 	return 0;
 
+err_engine_stop:
+	crypto_engine_stop(pfce->engine);
+err_engine_exit:
+	crypto_engine_exit(pfce->engine);
 err_msg_cleanup:
 	pfce_msg_service_close(pfce->transport.se);
 err_mu_cleanup:
 	pfce_mu_cleanup(&pfce->transport.mu);
+err_destroy_wq:
+	destroy_workqueue(pfce->consumer.wq);
 
 	return ret;
 }
@@ -149,6 +846,17 @@ err_mu_cleanup:
 static void pfce_remove(struct platform_device *pdev)
 {
 	struct pfce_dev *pfce = platform_get_drvdata(pdev);
+
+	crypto_engine_stop(pfce->engine);
+	crypto_engine_exit(pfce->engine);
+
+	/*
+	 * Unregister first so no new requests arrive, then stop the engine and
+	 * let the worker finish what it already has before the ring goes away.
+	 */
+	pfce_unregister_algs();
+	cancel_work_sync(&pfce->consumer.work);
+	destroy_workqueue(pfce->consumer.wq);
 
 	pfce_msg_service_close(pfce->transport.se);
 	pfce_mu_cleanup(&pfce->transport.mu);
