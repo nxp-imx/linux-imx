@@ -20,8 +20,10 @@
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
 #include <linux/module.h>
+#include <linux/iopoll.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 
@@ -53,6 +55,12 @@
  * producer like dm-crypt without pushing back on it.
  */
 #define PFCE_SW_FIFO_DEPTH	512
+
+/*
+ * How long to wait for the engine to drain before giving up on suspending.
+ * Requests are short, so anything beyond this means it is not making progress.
+ */
+#define PFCE_DRAIN_TIMEOUT_MS	100
 
 /*
  * Requests between completion doorbells. The engine keeps a running count of
@@ -149,6 +157,8 @@ struct pfce_sw_req {
  * @inflight: requests handed to the engine, awaiting completion
  * @consumer: single-threaded worker draining the ring
  * @next_keyslot: next engine key slot to hand out
+ * @tfms: transforms holding a key slot, so they can be reloaded after resume
+ * @tfms_lock: protects @tfms
  * @lock: protects the ring indices and @next_keyslot
  */
 struct pfce_dev {
@@ -213,6 +223,10 @@ struct pfce_dev {
 	} consumer;
 
 	u32 next_keyslot;
+
+	struct list_head tfms;
+	struct mutex tfms_lock;	/* protects tfms */
+
 	spinlock_t lock;	/* protects sw_ring indices and next_keyslot */
 };
 
@@ -223,6 +237,9 @@ struct pfce_dev {
  * @chain_mode: chaining mode this transform implements
  * @key_slot: engine key slot holding this transform's key
  * @key_loaded: true once a key has been installed in @key_slot
+ * @key: key material, kept so the slot can be reloaded after resume
+ * @keylen: length of @key in bytes
+ * @list: links this transform into the device's list
  */
 struct pfce_cipher_ctx {
 	struct pfce_dev *pfce;
@@ -230,6 +247,11 @@ struct pfce_cipher_ctx {
 	enum pfce_aes_chain_mode chain_mode;
 	u8 key_slot;
 	bool key_loaded;
+
+	u8 key[AES_MAX_KEY_SIZE];
+	unsigned int keylen;
+
+	struct list_head list;
 };
 
 /**
@@ -349,8 +371,23 @@ static int pfce_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
 		return ret;
 	}
 
+	/*
+	 * The engine loses its key slots when it is powered down, and firmware
+	 * offers no way to read one back, so keep the material here to reload it
+	 * on resume. Without it a transform would come back pointing at an empty
+	 * slot and quietly produce wrong results.
+	 */
+	memcpy(ctx->key, key, keylen);
+	ctx->keylen = keylen;
+
 	ctx->key_slot = slot;
-	ctx->key_loaded = true;
+
+	if (!ctx->key_loaded) {
+		ctx->key_loaded = true;
+
+		guard(mutex)(&pfce->tfms_lock);
+		list_add_tail(&ctx->list, &pfce->tfms);
+	}
 
 	return 0;
 }
@@ -690,6 +727,27 @@ static void pfce_consumer_work(struct work_struct *work)
 }
 
 /*
+ * Run a request on the software fallback. The fallback is a synchronous
+ * implementation, so the request is done by the time this returns.
+ */
+static int pfce_fallback_crypt(struct skcipher_request *req)
+{
+	struct crypto_skcipher *tfm = crypto_skcipher_reqtfm(req);
+	struct pfce_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
+	struct pfce_cipher_req_ctx *rctx = skcipher_request_ctx(req);
+
+	skcipher_request_set_tfm(&rctx->fallback_req, ctx->fallback);
+	skcipher_request_set_callback(&rctx->fallback_req, req->base.flags,
+				      NULL, NULL);
+	skcipher_request_set_crypt(&rctx->fallback_req, req->src, req->dst,
+				   req->cryptlen, req->iv);
+
+	return rctx->encrypt ?
+	       crypto_skcipher_encrypt(&rctx->fallback_req) :
+	       crypto_skcipher_decrypt(&rctx->fallback_req);
+}
+
+/*
  * Hand a request to the consumer. Runs in the crypto engine thread; it maps the
  * request, puts it in the ring and returns without waiting for the engine.
  */
@@ -704,17 +762,7 @@ static int pfce_skcipher_do_one_req(struct crypto_engine *engine, void *areq)
 	int ret;
 
 	if (rctx->use_fallback) {
-		skcipher_request_set_tfm(&rctx->fallback_req, ctx->fallback);
-		skcipher_request_set_callback(&rctx->fallback_req,
-					      req->base.flags, NULL, NULL);
-		skcipher_request_set_crypt(&rctx->fallback_req, req->src,
-					   req->dst, req->cryptlen, req->iv);
-
-		ret = rctx->encrypt ?
-		      crypto_skcipher_encrypt(&rctx->fallback_req) :
-		      crypto_skcipher_decrypt(&rctx->fallback_req);
-
-		pfce_finalize(engine, req, ret);
+		pfce_finalize(engine, req, pfce_fallback_crypt(req));
 		return 0;
 	}
 
@@ -789,6 +837,7 @@ static int pfce_skcipher_crypt(struct skcipher_request *req, bool encrypt)
 	struct crypto_skcipher *tfm = crypto_skcipher_reqtfm(req);
 	struct pfce_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
 	struct pfce_cipher_req_ctx *rctx = skcipher_request_ctx(req);
+	int ret;
 
 	rctx->encrypt = encrypt;
 
@@ -801,8 +850,17 @@ static int pfce_skcipher_crypt(struct skcipher_request *req, bool encrypt)
 			     !IS_ALIGNED(req->cryptlen, AES_BLOCK_SIZE) ||
 			     req->cryptlen > PFCE_MAX_BUFFER_SIZE;
 
-	return crypto_transfer_skcipher_request_to_engine(ctx->pfce->engine,
-							 req);
+	ret = crypto_transfer_skcipher_request_to_engine(ctx->pfce->engine, req);
+
+	/*
+	 * The engine is stopped while the system is suspended, and says so by
+	 * refusing the request. Serve it from the fallback, which is what keeps
+	 * the algorithm usable while the hardware is not there.
+	 */
+	if (ret == -ESHUTDOWN)
+		return pfce_fallback_crypt(req);
+
+	return ret;
 }
 
 static int pfce_skcipher_encrypt(struct skcipher_request *req)
@@ -844,6 +902,12 @@ static void pfce_cra_exit(struct crypto_skcipher *tfm)
 {
 	struct pfce_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
 
+	if (ctx->key_loaded) {
+		guard(mutex)(&ctx->pfce->tfms_lock);
+		list_del(&ctx->list);
+	}
+
+	memzero_explicit(ctx->key, sizeof(ctx->key));
 	crypto_free_skcipher(ctx->fallback);
 }
 
@@ -1118,6 +1182,8 @@ static int pfce_probe(struct platform_device *pdev)
 
 	pfce->dev = dev;
 	spin_lock_init(&pfce->lock);
+	mutex_init(&pfce->tfms_lock);
+	INIT_LIST_HEAD(&pfce->tfms);
 	INIT_WORK(&pfce->consumer.work, pfce_consumer_work);
 	platform_set_drvdata(pdev, pfce);
 
@@ -1220,6 +1286,102 @@ static void pfce_remove(struct platform_device *pdev)
 	pfce_mu_cleanup(&pfce->transport.mu);
 }
 
+/* True once nothing is queued, staged or in flight. */
+static bool pfce_idle(struct pfce_dev *pfce)
+{
+	guard(spinlock_irqsave)(&pfce->lock);
+
+	return !pfce->sw_ring.count && !pfce->batch.slot &&
+	       !pfce->inflight.count;
+}
+
+/*
+ * The engine sits in a power domain that is turned off when the system
+ * suspends, and it keeps nothing across that: key slots are cleared and the
+ * count of finished requests restarts from zero.
+ *
+ * Nothing can be left in flight, because the ids of those requests could not be
+ * matched against a count that has restarted. Stop taking new work, wait for
+ * what is already there to finish, and refuse to suspend if it will not.
+ */
+static int pfce_suspend(struct device *dev)
+{
+	struct pfce_dev *pfce = dev_get_drvdata(dev);
+	bool idle;
+	int ret;
+
+	/*
+	 * Stop taking new work. Requests arriving from now on are refused by the
+	 * engine and served by the fallback instead.
+	 */
+	ret = crypto_engine_stop(pfce->engine);
+	if (ret)
+		return ret;
+
+	/* Then let the worker finish what it is already holding. */
+	ret = read_poll_timeout(pfce_idle, idle, idle, 1000,
+				PFCE_DRAIN_TIMEOUT_MS * USEC_PER_MSEC, false,
+				pfce);
+	if (ret) {
+		dev_err(dev, "engine did not drain, refusing to suspend\n");
+		crypto_engine_start(pfce->engine);
+		return -EBUSY;
+	}
+
+	flush_work(&pfce->consumer.work);
+
+	pfce_msg_service_close(pfce->transport.se);
+
+	return 0;
+}
+
+static int pfce_resume(struct device *dev)
+{
+	struct pfce_dev *pfce = dev_get_drvdata(dev);
+	struct pfce_cipher_ctx *ctx;
+	int ret;
+
+	ret = pfce_msg_service_open(pfce->transport.se);
+	if (ret)
+		return ret;
+
+	if (!pfce_msg_done_id(&pfce->transport.mu)) {
+		/*
+		 * Firmware restarts its count of finished requests, so the driver has to
+		 * start from the same point or the first completion would look stale.
+		 * Nothing is in flight, so there is no id left to compare against.
+		 */
+		scoped_guard(spinlock_irqsave, &pfce->lock) {
+			pfce->inflight.last_reaped_id = 0;
+			pfce->inflight.head = 0;
+			pfce->inflight.tail = 0;
+			pfce->since_irq = 0;
+		}
+
+		/* The key slots came back empty, so put the keys back. */
+		scoped_guard(mutex, &pfce->tfms_lock) {
+			list_for_each_entry(ctx, &pfce->tfms, list) {
+				ret = pfce_msg_load_key(pfce->transport.se,
+							ctx->key_slot, ctx->key,
+							ctx->keylen);
+				if (ret) {
+					/*
+					 * Leave this transform on the fallback rather
+					 * than let it offload to an empty slot.
+					 */
+					dev_err(dev, "failed to restore key slot %u: %d\n",
+						ctx->key_slot, ret);
+					ctx->key_loaded = false;
+				}
+			}
+		}
+	}
+
+	return crypto_engine_start(pfce->engine);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(pfce_pm_ops, pfce_suspend, pfce_resume);
+
 static const struct of_device_id pfce_dt_ids[] = {
 	{ .compatible = "nxp,pfce-crypto" },
 	{ }
@@ -1232,6 +1394,7 @@ static struct platform_driver pfce_driver = {
 	.driver = {
 		.name = "pfce-crypto",
 		.of_match_table = pfce_dt_ids,
+		.pm = pm_sleep_ptr(&pfce_pm_ops),
 	},
 };
 module_platform_driver(pfce_driver);
