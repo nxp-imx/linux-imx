@@ -29,8 +29,8 @@
 #define IMX_MU_CHANS		24
 /* TX0/RX0/RXDB[0-3] */
 #define IMX_MU_SCU_CHANS	6
-/* TX0/RX0 */
-#define IMX_MU_S4_CHANS		2
+/* TX0/RX0/RXDB0 */
+#define IMX_MU_S4_CHANS		3
 #define IMX_MU_CHAN_NAME_SIZE	32
 
 #define IMX_MU_V2_PAR_OFF	0x4
@@ -1204,6 +1204,7 @@ static const struct imx_mu_dcfg imx_mu_cfg_imx94_v2x = {
 	.tx     = imx_mu_specific_tx,
 	.rx     = imx_mu_specific_rx,
 	.init   = imx_mu_init_specific,
+	.rxdb   = imx_mu_generic_rxdb,
 	.type   = IMX_MU_V2 | IMX_MU_V2_S4 | IMX_MU_V2_V2X,
 	.xTR    = 0x200,
 	.xRR    = 0x280,
@@ -1265,11 +1266,13 @@ static const struct of_device_id imx_mu_dt_ids[] = {
 	{ .compatible = "fsl,imx8ulp-mu-s4", .data = &imx_mu_cfg_imx8ulp_s4 },
 	{ .compatible = "fsl,imx93-mu-s4", .data = &imx_mu_cfg_imx93_s4 },
 	{ .compatible = "fsl,imx94-mu-ele", .data = &imx_mu_cfg_imx94_ele },
+	{ .compatible = "fsl,imx94-mu-prime", .data = &imx_mu_cfg_imx94_v2x },
 	{ .compatible = "fsl,imx94-mu-v2x", .data = &imx_mu_cfg_imx94_v2x },
 	{ .compatible = "fsl,imx95-mu", .data = &imx_mu_cfg_imx8ulp },
 	{ .compatible = "fsl,imx95-mu-cm0p", .data = &imx_mu_cfg_imx95_cm0p },
 	{ .compatible = "fsl,imx95-mu-ele", .data = &imx_mu_cfg_imx8ulp_s4 },
 	{ .compatible = "fsl,imx95-mu-v2x", .data = &imx_mu_cfg_imx95_v2x },
+	{ .compatible = "fsl,imx952-mu-prime", .data = &imx_mu_cfg_imx94_v2x },
 	{ .compatible = "fsl,imx8-mu-scu", .data = &imx_mu_cfg_imx8_scu },
 	{ .compatible = "fsl,imx8-mu-seco", .data = &imx_mu_cfg_imx8_seco },
 	{ },
