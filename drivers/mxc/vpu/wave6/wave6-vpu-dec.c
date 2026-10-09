@@ -1035,7 +1035,7 @@ finish_decode:
 
 static int wave6_vpu_dec_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(file));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(file);
 	if (inst->dev->trusty_dev)
 		strscpy(cap->driver, VPU_SECURE_DEC_DRV_NAME, sizeof(cap->driver));
 	else
