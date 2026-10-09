@@ -107,8 +107,9 @@ struct pfce_sw_req {
  * @engine: crypto engine serialising requests
  * @transport: MU transport and firmware protocol contexts
  * @hw_fifo_depth: depth of the engine internal request FIFO
- * @done: signalled by the doorbell when the pushed request finishes
+ * @done: signalled by the doorbell when the pushed batch finishes
  * @sw_ring: software request ring
+ * @batch: descriptors staged in the MU packing area, not yet pushed
  * @consumer: single-threaded worker draining the ring
  * @next_keyslot: next engine key slot to hand out
  * @lock: protects the ring indices and @next_keyslot
@@ -138,6 +139,15 @@ struct pfce_dev {
 		u32 tail;	/* where the consumer takes */
 		u32 count;	/* queued, not yet pushed */
 	} sw_ring;
+
+	/*
+	 * Only the consumer touches this, so it needs no lock.
+	 */
+	struct {
+		u32 slot;	/* next packing slot to fill */
+		u32 mask;	/* slots filled so far */
+		struct pfce_sw_req *sr[PFCE_BATCH_SIZE];
+	} batch;
 
 	struct {
 		struct workqueue_struct *wq;
@@ -295,13 +305,13 @@ static void pfce_release_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 }
 
 /*
- * Push the request at the ring tail and wait for the engine to finish it.
- * Returns false when the ring is empty.
+ * Take the request at the ring tail and stage its descriptor in the next
+ * packing slot. Returns false when there is nothing ready to stage.
  */
-static bool pfce_push_one(struct pfce_dev *pfce)
+static bool pfce_stage_one(struct pfce_dev *pfce)
 {
 	struct pfce_sw_req *sr;
-	int ret;
+	u8 flag;
 
 	scoped_guard(spinlock_irqsave, &pfce->lock) {
 		if (!pfce->sw_ring.count)
@@ -322,57 +332,100 @@ static bool pfce_push_one(struct pfce_dev *pfce)
 		pfce->sw_ring.count--;
 	}
 
-	reinit_completion(&pfce->done);
+	/*
+	 * Ask for the doorbell on the last descriptor of the batch only: the
+	 * engine finishes them in order, so one doorbell covers the whole batch.
+	 */
+	flag = pfce->batch.slot == PFCE_BATCH_SIZE - 1 ? PFCE_FLAG_POP_IRQ :
+							PFCE_FLAG_POP;
 
 	pfce_msg_aes_pack(&pfce->transport.mu, PFCE_AES_CHAIN_CBC, sr->encrypt,
 			  sr->key_slot, sr->req->iv, sr->src_dma, sr->dst_dma,
-			  sr->req->cryptlen, 0, PFCE_FLAG_POP_IRQ, sr->status_buf,
+			  sr->req->cryptlen, pfce->batch.slot, flag, sr->status_buf,
 			  sr->status_buf_dma);
 
-	ret = pfce_msg_push(pfce->transport.se, BIT(0), NULL);
+	pfce->batch.sr[pfce->batch.slot] = sr;
+	pfce->batch.mask |= BIT(pfce->batch.slot);
+	pfce->batch.slot++;
+
+	return true;
+}
+
+/* Submit the staged descriptors and complete them once the engine is done. */
+static void pfce_flush_batch(struct pfce_dev *pfce)
+{
+	u32 last = pfce->batch.slot - 1;
+	u32 i;
+	int ret;
+
+	if (!pfce->batch.slot)
+		return;
+
+	/*
+	 * A batch that is not full has no descriptor carrying the doorbell yet,
+	 * so put it on the last one that is staged.
+	 */
+	if (last != PFCE_BATCH_SIZE - 1)
+		pfce_msg_set_irq(&pfce->transport.mu, last);
+
+	reinit_completion(&pfce->done);
+
+	ret = pfce_msg_push(pfce->transport.se, pfce->batch.mask, NULL);
 	if (ret)
 		goto out;
 
 	/*
-	 * The push only queued the request. Because it was packed asking for a
-	 * doorbell, wait for that doorbell before touching the output.
+	 * The push only queued the batch. Wait for the doorbell the last
+	 * descriptor asked for before touching any output.
 	 */
 	if (!wait_for_completion_timeout(&pfce->done,
 					 msecs_to_jiffies(PFCE_REQ_TIMEOUT_MS))) {
 		dev_err(pfce->dev, "timed out waiting for completion\n");
 		ret = -ETIMEDOUT;
-		goto out;
-	}
-
-	/*
-	 * Firmware writes the status buffer only when a request fails, so
-	 * anything other than the preset success value is an error.
-	 */
-	if (sr->status_buf->status_code != PFCE_STATUS_SUCCESS) {
-		dev_err(pfce->dev, "request failed: status 0x%x\n",
-			sr->status_buf->status_code);
-		ret = -EIO;
 	}
 
 out:
-	pfce_finalize(pfce->engine, sr->req, ret);
-	pfce_release_slot(pfce, sr);
+	for (i = 0; i < pfce->batch.slot; i++) {
+		struct pfce_sw_req *sr = pfce->batch.sr[i];
+		int err = ret;
 
-	return true;
+		/*
+		 * Firmware writes a status buffer only when that request fails,
+		 * so anything other than the preset success value is an error.
+		 * Each request carries its own, so one failure in a batch does
+		 * not taint the others.
+		 */
+		if (!err && sr->status_buf->status_code != PFCE_STATUS_SUCCESS) {
+			dev_err(pfce->dev, "request failed: status 0x%x\n",
+				sr->status_buf->status_code);
+			err = -EIO;
+		}
+
+		pfce_finalize(pfce->engine, sr->req, err);
+		pfce_release_slot(pfce, sr);
+	}
+
+	pfce->batch.slot = 0;
+	pfce->batch.mask = 0;
 }
 
 /*
- * Drain the ring. Runs on an ordered workqueue, so there is only ever one
- * instance of it, which makes it the sole consumer of the ring tail and of the
- * MU packing area.
+ * Drain the ring, pushing up to PFCE_BATCH_SIZE requests at a time. Runs on an
+ * ordered workqueue, so there is only ever one instance of it, which makes it
+ * the sole consumer of the ring tail and of the MU packing area.
  */
 static void pfce_consumer_work(struct work_struct *work)
 {
 	struct pfce_dev *pfce = container_of(work, struct pfce_dev,
 					     consumer.work);
 
-	while (pfce_push_one(pfce))
-		;
+	while (pfce_stage_one(pfce)) {
+		if (pfce->batch.slot == PFCE_BATCH_SIZE)
+			pfce_flush_batch(pfce);
+	}
+
+	/* Nothing left to stage: submit whatever is still held back. */
+	pfce_flush_batch(pfce);
 }
 
 /*
