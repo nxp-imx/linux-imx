@@ -19,6 +19,7 @@
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/iopoll.h>
 #include <linux/of.h>
@@ -88,6 +89,19 @@
  */
 #define PFCE_HW_FIFO_HEADROOM	4
 
+/*
+ * Free credit below which a new batch is not started. Credit comes back in
+ * lumps when a reap runs, but is spent one request at a time, so the tail of a
+ * lump is only enough for a short batch. Waiting for the next reap instead
+ * trades a few idle engine slots for deeper pushes, which is the trade that
+ * matters: a push is a synchronous round-trip, so its cost is the same whether
+ * it carries one request or a full batch.
+ *
+ * Set to 1 to disable, which makes the gate unreachable: the credit check it
+ * sits behind has already returned by then.
+ */
+#define PFCE_PUSH_MIN_DEPTH	PFCE_BATCH_SIZE
+
 struct pfce_skcipher_alg;
 
 /* State of a software ring slot. */
@@ -155,6 +169,7 @@ struct pfce_sw_req {
  * @batch: descriptors staged in the MU packing area, not yet pushed
  * @since_irq: requests staged since one last asked for a doorbell
  * @inflight: requests handed to the engine, awaiting completion
+ * @min_push_depth: free credit below which a new batch is not started
  * @consumer: single-threaded worker draining the ring
  * @next_keyslot: next engine key slot to hand out
  * @tfms: transforms holding a key slot, so they can be reloaded after resume
@@ -216,6 +231,13 @@ struct pfce_dev {
 		u32 credit;	/* how many may be in flight at once */
 		u32 last_reaped_id;
 	} inflight;
+
+	/*
+	 * Clamped to the credit at probe: a cap larger than the credit could
+	 * never be met, and the gate it drives would then never let anything
+	 * through.
+	 */
+	u32 min_push_depth;
 
 	struct {
 		struct workqueue_struct *wq;
@@ -529,6 +551,22 @@ static bool pfce_stage_one(struct pfce_dev *pfce)
 		 */
 		if (pfce->inflight.count + pfce->batch.slot >=
 		    pfce->inflight.credit)
+			return false;
+
+		/*
+		 * Credit is released in lumps when a reap runs, and consumed one
+		 * request at a time. Staging into the last few free slots therefore
+		 * produces a batch that is short for no reason: waiting for the next
+		 * reap costs nothing, because it is already guaranteed to run while
+		 * anything is in flight, and it frees a whole lump at once.
+		 *
+		 * Only applies before anything is staged. A batch that has
+		 * already started is never held back here, so no request is
+		 * left sitting in the packing area.
+		 */
+		if (!pfce->batch.slot &&
+		    pfce->inflight.credit - pfce->inflight.count <
+		    pfce->min_push_depth)
 			return false;
 
 		sr = &pfce->sw_ring.slot[pfce->sw_ring.tail];
@@ -1031,6 +1069,13 @@ static int pfce_alloc_inflight_ring(struct pfce_dev *pfce)
 	}
 
 	pfce->inflight.credit = depth - PFCE_HW_FIFO_HEADROOM;
+
+	/*
+	 * A cap above the credit could never be met, and the gate it drives
+	 * would then hold every batch back waiting for a reap that frees
+	 * nothing more, which would stall the driver outright.
+	 */
+	pfce->min_push_depth = umin(PFCE_PUSH_MIN_DEPTH, pfce->inflight.credit);
 
 	/*
 	 * One entry more than the credit allows in flight: a head/tail ring can
