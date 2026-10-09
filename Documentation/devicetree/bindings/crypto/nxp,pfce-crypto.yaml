@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/crypto/nxp,pfce-crypto.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: NXP PFCE (PRIME Fast Crypto Engine)
+
+maintainers:
+  - Pankaj Gupta <pankaj.gupta@nxp.com>
+
+description: |
+  The PRIME Fast Crypto Engine (PFCE) is a symmetric-crypto accelerator in the
+  V2X subsystem of the i.MX94 family. It is not memory mapped to the host.
+  Instead the host driver talks to the PFCE firmware service through a
+  Messaging Unit (MU). Request descriptors are written into the MU message
+  buffer, a push command hands them to the engine, and completions are reported
+  through an asynchronous doorbell channel.
+
+  Because the engine is reached only over the MU, this node has no "reg"
+  property. The transmit and receive channels of that MU belong to the
+  secure-enclave interface which carries the control messages, so this node
+  describes only the doorbell that reports completion.
+
+properties:
+  compatible:
+    const: nxp,pfce-crypto
+
+  mboxes:
+    items:
+      - description: receive doorbell signalling request completion
+
+  mbox-names:
+    items:
+      - const: rxdb
+
+required:
+  - compatible
+  - mboxes
+  - mbox-names
+
+additionalProperties: false
+
+examples:
+  - |
+    pfce-crypto {
+        compatible = "nxp,pfce-crypto";
+        mboxes = <&v2x_mu2 3 0>;
+        mbox-names = "rxdb";
+    };
