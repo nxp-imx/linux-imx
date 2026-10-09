@@ -87,6 +87,13 @@ enum pfce_sr_state {
  * @dst_dma: DMA address of the output buffer
  * @src_nents: segment count returned when mapping the input
  * @dst_nents: segment count returned when mapping the output
+ * @inplace: true when the request encrypts in place, so one mapping covers
+ *	     both directions and only one unmap is owed
+ * @bounced: true when the payload was copied through the bounce buffers
+ * @bounce_src: contiguous input buffer used when bouncing
+ * @bounce_dst: contiguous output buffer used when bouncing
+ * @bounce_src_dma: DMA address of @bounce_src
+ * @bounce_dst_dma: DMA address of @bounce_dst
  * @status_buf: status buffer firmware writes on failure
  * @status_buf_dma: DMA address of @status_buf
  *
@@ -105,6 +112,13 @@ struct pfce_sw_req {
 	dma_addr_t dst_dma;
 	int src_nents;
 	int dst_nents;
+
+	bool inplace;
+	bool bounced;
+	void *bounce_src;
+	void *bounce_dst;
+	dma_addr_t bounce_src_dma;
+	dma_addr_t bounce_dst_dma;
 
 	struct pfce_status_buf *status_buf;
 	dma_addr_t status_buf_dma;
@@ -320,11 +334,101 @@ static int pfce_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
 	return 0;
 }
 
+/*
+ * Describe the payload to the engine. A descriptor names one input and one
+ * output buffer, so a scatterlist that does not map to a single segment is
+ * copied through the per-slot bounce buffers instead.
+ */
+static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr,
+			    struct skcipher_request *req)
+{
+	int src_nents, dst_nents;
+
+	/*
+	 * An in-place request hands the same scatterlist in as both source and
+	 * destination. Mapping it twice would hand out two bounce allocations
+	 * for one buffer while only one of them is ever named in the descriptor
+	 * and only one is ever unmapped, so map it once, bidirectionally, and
+	 * remember that a single unmap settles it.
+	 */
+	sr->inplace = req->src == req->dst;
+
+	if (sr->inplace) {
+		src_nents = dma_map_sg(pfce->dev, req->src, sg_nents(req->src),
+				       DMA_BIDIRECTIONAL);
+		if (!src_nents)
+			return -ENOMEM;
+
+		dst_nents = src_nents;
+	} else {
+		src_nents = dma_map_sg(pfce->dev, req->src, sg_nents(req->src),
+				       DMA_TO_DEVICE);
+		if (!src_nents)
+			return -ENOMEM;
+
+		dst_nents = dma_map_sg(pfce->dev, req->dst, sg_nents(req->dst),
+				       DMA_FROM_DEVICE);
+		if (!dst_nents) {
+			dma_unmap_sg(pfce->dev, req->src, src_nents,
+				     DMA_TO_DEVICE);
+			return -ENOMEM;
+		}
+	}
+
+	if (src_nents == 1 && dst_nents == 1) {
+		sr->src_nents = src_nents;
+		sr->dst_nents = dst_nents;
+		sr->src_dma = sg_dma_address(req->src);
+		sr->dst_dma = sg_dma_address(req->dst);
+
+		return 0;
+	}
+
+	/*
+	 * Fragmented: the mappings are of no use, so drop them and gather the
+	 * payload into the buffers that are already mapped and contiguous.
+	 */
+	if (sr->inplace) {
+		dma_unmap_sg(pfce->dev, req->src, src_nents, DMA_BIDIRECTIONAL);
+	} else {
+		dma_unmap_sg(pfce->dev, req->dst, dst_nents, DMA_FROM_DEVICE);
+		dma_unmap_sg(pfce->dev, req->src, src_nents, DMA_TO_DEVICE);
+	}
+
+	scatterwalk_map_and_copy(sr->bounce_src, req->src, 0, req->cryptlen, 0);
+	dma_sync_single_for_device(pfce->dev, sr->bounce_src_dma,
+				   req->cryptlen, DMA_TO_DEVICE);
+
+	sr->src_dma = sr->bounce_src_dma;
+	sr->dst_dma = sr->bounce_dst_dma;
+	sr->bounced = true;
+
+	return 0;
+}
+
 /* Release the mappings a slot holds and return it to the ring. */
 static void pfce_release_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 {
-	dma_unmap_sg(pfce->dev, sr->req->dst, sr->dst_nents, DMA_FROM_DEVICE);
-	dma_unmap_sg(pfce->dev, sr->req->src, sr->src_nents, DMA_TO_DEVICE);
+	if (sr->bounced) {
+		dma_sync_single_for_cpu(pfce->dev, sr->bounce_dst_dma,
+					sr->req->cryptlen, DMA_FROM_DEVICE);
+		scatterwalk_map_and_copy(sr->bounce_dst, sr->req->dst, 0,
+					 sr->req->cryptlen, 1);
+		sr->bounced = false;
+	} else if (sr->inplace) {
+		/*
+		 * One bidirectional mapping covers both directions, so it is
+		 * released once. Unmapping it twice would return the same
+		 * bounce slots to the allocator twice.
+		 */
+		dma_unmap_sg(pfce->dev, sr->req->src, sr->src_nents,
+			     DMA_BIDIRECTIONAL);
+	} else {
+		dma_unmap_sg(pfce->dev, sr->req->dst, sr->dst_nents,
+			     DMA_FROM_DEVICE);
+		dma_unmap_sg(pfce->dev, sr->req->src, sr->src_nents,
+			     DMA_TO_DEVICE);
+	}
 
 	/*
 	 * Marking the slot free is what allows the producer to claim it again,
@@ -595,22 +699,9 @@ static int pfce_skcipher_do_one_req(struct crypto_engine *engine, void *areq)
 		pfce->sw_ring.count++;
 	}
 
-	sr->src_nents = dma_map_sg(pfce->dev, req->src, sg_nents(req->src),
-				   DMA_TO_DEVICE);
-	if (!sr->src_nents) {
-		ret = -ENOMEM;
+	ret = pfce_map_request(pfce, sr, req);
+	if (ret)
 		goto err_drop_slot;
-	}
-
-	sr->dst_nents = dma_map_sg(pfce->dev, req->dst, sg_nents(req->dst),
-				   DMA_FROM_DEVICE);
-	if (!sr->dst_nents) {
-		ret = -ENOMEM;
-		goto err_unmap_src;
-	}
-
-	sr->src_dma = sg_dma_address(req->src);
-	sr->dst_dma = sg_dma_address(req->dst);
 
 	/*
 	 * Publish the slot only now that it is fully described, so the consumer
@@ -623,8 +714,6 @@ static int pfce_skcipher_do_one_req(struct crypto_engine *engine, void *areq)
 
 	return 0;
 
-err_unmap_src:
-	dma_unmap_sg(pfce->dev, req->src, sr->src_nents, DMA_TO_DEVICE);
 err_drop_slot:
 	/*
 	 * The slot was never published, and this is still the most recently
@@ -653,15 +742,12 @@ static int pfce_skcipher_crypt(struct skcipher_request *req, bool encrypt)
 
 	/*
 	 * Fall back when the engine cannot serve the request: no key installed,
-	 * a length that is not a whole number of blocks, a payload beyond what
-	 * one descriptor can describe, or a scatterlist that is not a single
-	 * segment. A descriptor names one input and one output buffer, so a
-	 * fragmented list cannot be offloaded until bounce buffers exist.
+	 * a length that is not a whole number of blocks, or a payload beyond
+	 * what one descriptor can describe.
 	 */
 	rctx->use_fallback = !ctx->key_loaded ||
 			     !IS_ALIGNED(req->cryptlen, AES_BLOCK_SIZE) ||
-			     req->cryptlen > PFCE_MAX_BUFFER_SIZE ||
-			     sg_nents(req->src) != 1 || sg_nents(req->dst) != 1;
+			     req->cryptlen > PFCE_MAX_BUFFER_SIZE;
 
 	return crypto_transfer_skcipher_request_to_engine(ctx->pfce->engine,
 							 req);
@@ -782,9 +868,29 @@ static int pfce_alloc_sw_ring(struct pfce_dev *pfce)
 		return -ENOMEM;
 
 	for (i = 0; i < PFCE_SW_FIFO_DEPTH; i++) {
-		pfce->sw_ring.slot[i].status_buf = &status_buf[i];
-		pfce->sw_ring.slot[i].status_buf_dma = status_buf_dma +
-						       i * sizeof(*status_buf);
+		struct pfce_sw_req *sr = &pfce->sw_ring.slot[i];
+
+		sr->status_buf = &status_buf[i];
+		sr->status_buf_dma = status_buf_dma + i * sizeof(*status_buf);
+
+		/*
+		 * Bounce buffers are mapped once and kept for the lifetime of
+		 * the device: a request that needs one is already paying for a
+		 * copy, so it should not also pay to set up a mapping.
+		 */
+		sr->bounce_src = dmam_alloc_coherent(pfce->dev,
+						     PFCE_MAX_BUFFER_SIZE,
+						     &sr->bounce_src_dma,
+						     GFP_KERNEL);
+		if (!sr->bounce_src)
+			return -ENOMEM;
+
+		sr->bounce_dst = dmam_alloc_coherent(pfce->dev,
+						     PFCE_MAX_BUFFER_SIZE,
+						     &sr->bounce_dst_dma,
+						     GFP_KERNEL);
+		if (!sr->bounce_dst)
+			return -ENOMEM;
 	}
 
 	return 0;
