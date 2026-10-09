@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0
+
+config CRYPTO_DEV_PFCE
+	tristate "NXP PFCE (PRIME Fast Crypto Engine)"
+	depends on IMX_MBOX && IMX_SEC_ENCLAVE && ARCH_MXC && ARM64 && OF
+	select CRYPTO_SKCIPHER
+	select CRYPTO_ENGINE
+	help
+	  Enables support for the PRIME Fast Crypto Engine (PFCE) found in the
+	  Edgelock Accelerator ELA(Prime) subsystem of the NXP i.MX94 family.
+	  The engine is reached over a Messaging Unit rather than being memory
+	  mapped, and is driven by the V2X firmware.
+
+	  Say Y or M here to offload symmetric crypto to the engine. When built
+	  as a module it is called pfce-crypto.
