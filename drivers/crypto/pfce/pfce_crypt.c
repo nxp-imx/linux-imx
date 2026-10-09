@@ -16,7 +16,6 @@
 #include <crypto/internal/skcipher.h>
 #include <crypto/scatterwalk.h>
 #include <linux/array_size.h>
-#include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
@@ -50,16 +49,23 @@
 #define PFCE_MAX_BUFFER_SIZE	(16 * 1024)
 
 /*
- * How long to wait for the engine to finish a request. Generous: it only has to
- * be longer than the worst-case time for a full payload.
- */
-#define PFCE_REQ_TIMEOUT_MS	1000
-
-/*
  * Depth of the software request ring. Deep enough to absorb a burst from a
  * producer like dm-crypt without pushing back on it.
  */
 #define PFCE_SW_FIFO_DEPTH	512
+
+/*
+ * Credit cap to use when firmware does not report a usable FIFO depth.
+ */
+#define PFCE_HW_FIFO_DEPTH	256
+
+/*
+ * Slots of the engine FIFO left unused. Firmware reports the total depth, but
+ * driving it right to the edge leaves no room for the requests it accepts
+ * between the moment credit is computed and the moment the push lands, so keep
+ * a few in reserve.
+ */
+#define PFCE_HW_FIFO_HEADROOM	4
 
 struct pfce_skcipher_alg;
 
@@ -76,6 +82,7 @@ enum pfce_sr_state {
  * @state: where the request is in the pipeline
  * @encrypt: direction of the request
  * @key_slot: engine key slot to use
+ * @req_id: identifier firmware gave this request when it was pushed
  * @src_dma: DMA address of the input buffer
  * @dst_dma: DMA address of the output buffer
  * @src_nents: segment count returned when mapping the input
@@ -92,6 +99,8 @@ struct pfce_sw_req {
 	bool encrypt;
 	u8 key_slot;
 
+	u32 req_id;
+
 	dma_addr_t src_dma;
 	dma_addr_t dst_dma;
 	int src_nents;
@@ -107,9 +116,9 @@ struct pfce_sw_req {
  * @engine: crypto engine serialising requests
  * @transport: MU transport and firmware protocol contexts
  * @hw_fifo_depth: depth of the engine internal request FIFO
- * @done: signalled by the doorbell when the pushed batch finishes
  * @sw_ring: software request ring
  * @batch: descriptors staged in the MU packing area, not yet pushed
+ * @inflight: requests handed to the engine, awaiting completion
  * @consumer: single-threaded worker draining the ring
  * @next_keyslot: next engine key slot to hand out
  * @lock: protects the ring indices and @next_keyslot
@@ -131,8 +140,6 @@ struct pfce_dev {
 
 	u32 hw_fifo_depth;
 
-	struct completion done;
-
 	struct {
 		struct pfce_sw_req *slot;
 		u32 head;	/* where the producer adds */
@@ -148,6 +155,22 @@ struct pfce_dev {
 		u32 mask;	/* slots filled so far */
 		struct pfce_sw_req *sr[PFCE_BATCH_SIZE];
 	} batch;
+
+	/*
+	 * Requests the engine has been given but has not finished. The ring is
+	 * in push order, which is also completion order, so the reaper can walk
+	 * it from the tail. It holds one more entry than the credit cap allows
+	 * in flight, so a full ring never looks empty.
+	 */
+	struct {
+		struct pfce_sw_req **ring;
+		u32 ring_size;
+		u32 head;	/* where the consumer appends */
+		u32 tail;	/* where the reaper takes */
+		u32 count;	/* handed over, not yet reaped */
+		u32 credit;	/* how many may be in flight at once */
+		u32 last_reaped_id;
+	} inflight;
 
 	struct {
 		struct workqueue_struct *wq;
@@ -211,6 +234,16 @@ struct pfce_skcipher_alg {
 	bool registered;
 };
 
+/*
+ * True when request id a is newer than b. Ids advance in fixed steps across the
+ * whole 32-bit range and wrap; the number in flight is tiny next to the 2^31
+ * half-window, so a signed difference gives the right answer across a wrap.
+ */
+static bool pfce_id_after(u32 a, u32 b)
+{
+	return (s32)(a - b) > 0;
+}
+
 /* Finalise a request from the crypto engine thread. */
 static void pfce_finalize(struct crypto_engine *engine,
 			  struct skcipher_request *req, int err)
@@ -228,7 +261,7 @@ static void pfce_doorbell(void *data)
 {
 	struct pfce_dev *pfce = data;
 
-	complete(&pfce->done);
+	queue_work(pfce->consumer.wq, &pfce->consumer.work);
 }
 
 static int pfce_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
@@ -317,6 +350,16 @@ static bool pfce_stage_one(struct pfce_dev *pfce)
 		if (!pfce->sw_ring.count)
 			return false;
 
+		/*
+		 * Requests already staged are not in flight yet but will be once
+		 * the batch is pushed, so they have to be counted against the
+		 * credit too. Without that a full batch could overshoot the cap
+		 * and overrun the in-flight ring.
+		 */
+		if (pfce->inflight.count + pfce->batch.slot >=
+		    pfce->inflight.credit)
+			return false;
+
 		sr = &pfce->sw_ring.slot[pfce->sw_ring.tail];
 
 		/*
@@ -355,6 +398,7 @@ static bool pfce_stage_one(struct pfce_dev *pfce)
 static void pfce_flush_batch(struct pfce_dev *pfce)
 {
 	u32 last = pfce->batch.slot - 1;
+	u32 last_id;
 	u32 i;
 	int ret;
 
@@ -368,45 +412,88 @@ static void pfce_flush_batch(struct pfce_dev *pfce)
 	if (last != PFCE_BATCH_SIZE - 1)
 		pfce_msg_set_irq(&pfce->transport.mu, last);
 
-	reinit_completion(&pfce->done);
+	ret = pfce_msg_push(pfce->transport.se, pfce->batch.mask, &last_id);
+	if (ret) {
+		/* Never reached the engine: fail the batch here. */
+		for (i = 0; i < pfce->batch.slot; i++) {
+			struct pfce_sw_req *sr = pfce->batch.sr[i];
+			struct skcipher_request *req = sr->req;
 
-	ret = pfce_msg_push(pfce->transport.se, pfce->batch.mask, NULL);
-	if (ret)
-		goto out;
-
-	/*
-	 * The push only queued the batch. Wait for the doorbell the last
-	 * descriptor asked for before touching any output.
-	 */
-	if (!wait_for_completion_timeout(&pfce->done,
-					 msecs_to_jiffies(PFCE_REQ_TIMEOUT_MS))) {
-		dev_err(pfce->dev, "timed out waiting for completion\n");
-		ret = -ETIMEDOUT;
+			pfce_release_slot(pfce, sr);
+			pfce_finalize(pfce->engine, req, ret);
+		}
+		goto done;
 	}
 
-out:
-	for (i = 0; i < pfce->batch.slot; i++) {
-		struct pfce_sw_req *sr = pfce->batch.sr[i];
-		int err = ret;
+	/*
+	 * Firmware reports the id of the last request in the batch. Ids advance
+	 * by a fixed step in push order, so the rest follow by stepping back.
+	 */
+	scoped_guard(spinlock_irqsave, &pfce->lock) {
+		for (i = 0; i < pfce->batch.slot; i++) {
+			struct pfce_sw_req *sr = pfce->batch.sr[i];
+
+			sr->req_id = last_id - (pfce->batch.slot - 1 - i) *
+					       PFCE_REQID_STEP;
+
+			pfce->inflight.ring[pfce->inflight.head] = sr;
+			pfce->inflight.head = (pfce->inflight.head + 1) %
+					      pfce->inflight.ring_size;
+			pfce->inflight.count++;
+		}
+	}
+
+done:
+	pfce->batch.slot = 0;
+	pfce->batch.mask = 0;
+}
+
+/*
+ * Complete every request the engine has finished. Firmware publishes the id of
+ * the last one it completed, and it completes them in push order, so everything
+ * in the in-flight ring up to that id is done.
+ */
+static void pfce_reap(struct pfce_dev *pfce)
+{
+	u32 done_id = pfce_msg_done_id(&pfce->transport.mu);
+
+	for (;;) {
+		struct skcipher_request *req;
+		struct pfce_sw_req *sr;
+		int err = 0;
+
+		scoped_guard(spinlock_irqsave, &pfce->lock) {
+			if (!pfce->inflight.count)
+				return;
+
+			sr = pfce->inflight.ring[pfce->inflight.tail];
+
+			/* Reached one the engine has not finished yet. */
+			if (pfce_id_after(sr->req_id, done_id))
+				return;
+
+			pfce->inflight.tail = (pfce->inflight.tail + 1) %
+					      pfce->inflight.ring_size;
+			pfce->inflight.count--;
+			pfce->inflight.last_reaped_id = sr->req_id;
+		}
 
 		/*
 		 * Firmware writes a status buffer only when that request fails,
 		 * so anything other than the preset success value is an error.
-		 * Each request carries its own, so one failure in a batch does
-		 * not taint the others.
+		 * Each request carries its own, so one failure does not taint
+		 * the requests around it.
 		 */
-		if (!err && sr->status_buf->status_code != PFCE_STATUS_SUCCESS) {
+		if (sr->status_buf->status_code != PFCE_PACK_MSG_STATUS_SUCCESS) {
 			dev_err(pfce->dev, "request failed: status 0x%x\n",
 				sr->status_buf->status_code);
 			err = -EIO;
 		}
 
-		pfce_finalize(pfce->engine, sr->req, err);
+		req = sr->req;
 		pfce_release_slot(pfce, sr);
+		pfce_finalize(pfce->engine, req, err);
 	}
-
-	pfce->batch.slot = 0;
-	pfce->batch.mask = 0;
 }
 
 /*
@@ -419,6 +506,9 @@ static void pfce_consumer_work(struct work_struct *work)
 	struct pfce_dev *pfce = container_of(work, struct pfce_dev,
 					     consumer.work);
 
+	/* Reap first: it frees the credit the staging below needs. */
+	pfce_reap(pfce);
+
 	while (pfce_stage_one(pfce)) {
 		if (pfce->batch.slot == PFCE_BATCH_SIZE)
 			pfce_flush_batch(pfce);
@@ -426,6 +516,21 @@ static void pfce_consumer_work(struct work_struct *work)
 
 	/* Nothing left to stage: submit whatever is still held back. */
 	pfce_flush_batch(pfce);
+
+	/*
+	 * A doorbell that arrived while this was running did not queue the work
+	 * again, because an ordered workqueue does not re-run an executing item.
+	 * Re-read the finished id and requeue if the engine moved on, so a
+	 * completion is never left stranded.
+	 */
+	scoped_guard(spinlock_irqsave, &pfce->lock) {
+		if (!pfce->inflight.count)
+			return;
+	}
+
+	if (pfce_id_after(pfce_msg_done_id(&pfce->transport.mu),
+			  pfce->inflight.last_reaped_id))
+		queue_work(pfce->consumer.wq, &pfce->consumer.work);
 }
 
 /*
@@ -686,6 +791,41 @@ static int pfce_alloc_sw_ring(struct pfce_dev *pfce)
 }
 
 /*
+ * Size the in-flight credit from what firmware reports and allocate the ring
+ * that tracks the requests it is holding.
+ */
+static int pfce_alloc_inflight_ring(struct pfce_dev *pfce)
+{
+	u32 depth = pfce->hw_fifo_depth;
+
+	/*
+	 * Fall back to a known-good depth if firmware reports something
+	 * unusable, so a bad value cannot stall the driver outright.
+	 */
+	if (depth <= PFCE_HW_FIFO_HEADROOM || depth > PFCE_HW_FIFO_DEPTH) {
+		dev_warn(pfce->dev, "firmware reports FIFO depth %u, using %u\n",
+			 depth, PFCE_HW_FIFO_DEPTH);
+		depth = PFCE_HW_FIFO_DEPTH;
+	}
+
+	pfce->inflight.credit = depth - PFCE_HW_FIFO_HEADROOM;
+
+	/*
+	 * One entry more than the credit allows in flight: a head/tail ring can
+	 * only tell full from empty if it never fills completely.
+	 */
+	pfce->inflight.ring_size = pfce->inflight.credit + 1;
+
+	pfce->inflight.ring = devm_kcalloc(pfce->dev, pfce->inflight.ring_size,
+					   sizeof(*pfce->inflight.ring),
+					   GFP_KERNEL);
+	if (!pfce->inflight.ring)
+		return -ENOMEM;
+
+	return 0;
+}
+
+/*
  * Index of the crypto service in the secure-enclave interface table of each
  * SoC. The table is per SoC and the entry is picked by position, so the
  * position has to be named here.
@@ -820,7 +960,6 @@ static int pfce_probe(struct platform_device *pdev)
 
 	pfce->dev = dev;
 	spin_lock_init(&pfce->lock);
-	init_completion(&pfce->done);
 	INIT_WORK(&pfce->consumer.work, pfce_consumer_work);
 	platform_set_drvdata(pdev, pfce);
 
@@ -859,6 +998,10 @@ static int pfce_probe(struct platform_device *pdev)
 
 	pfce->hw_fifo_depth = fw_info.fifo_entries;
 
+	ret = pfce_alloc_inflight_ring(pfce);
+	if (ret)
+		goto err_msg_cleanup;
+
 	pfce_mu_set_doorbell(&pfce->transport.mu, pfce_doorbell, pfce);
 
 	pfce->engine = crypto_engine_alloc_init_and_set(dev, true, true,
@@ -876,9 +1019,9 @@ static int pfce_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_engine_stop;
 
-	dev_info(dev, "firmware %u.%u.%u, request FIFO depth %u\n",
+	dev_info(dev, "firmware %u.%u.%u, in-flight credit %u\n",
 		 fw_info.version_major, fw_info.version_minor,
-		 fw_info.version_patch, pfce->hw_fifo_depth);
+		 fw_info.version_patch, pfce->inflight.credit);
 
 	return 0;
 
@@ -908,7 +1051,11 @@ static void pfce_remove(struct platform_device *pdev)
 	 * let the worker finish what it already has before the ring goes away.
 	 */
 	pfce_unregister_algs();
-	cancel_work_sync(&pfce->consumer.work);
+	/*
+	 * Requests may still be in flight, and only the worker can complete
+	 * them, so let it run to the end rather than cancelling it.
+	 */
+	flush_work(&pfce->consumer.work);
 	destroy_workqueue(pfce->consumer.wq);
 
 	pfce_msg_service_close(pfce->transport.se);
