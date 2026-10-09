@@ -116,6 +116,27 @@
 
 struct pfce_skcipher_alg;
 
+/*
+ * Why a request was not offloaded. Counted per reason, because the total
+ * alone does not say what to do about it: a length that is not block
+ * aligned is inherent to the caller, while an absent key or a stopped
+ * engine is a condition of this driver.
+ */
+enum pfce_fb_reason {
+	PFCE_FB_NO_KEY = 0,	/* no key installed in the engine */
+	PFCE_FB_UNALIGNED,	/* not a whole number of AES blocks */
+	PFCE_FB_TOO_BIG,	/* larger than one descriptor can describe */
+	PFCE_FB_STOPPED,	/* engine stopped while the system suspends */
+	PFCE_FB_REASONS
+};
+
+static const char * const pfce_fb_reason_name[PFCE_FB_REASONS] = {
+	[PFCE_FB_NO_KEY]	= "no_key",
+	[PFCE_FB_UNALIGNED]	= "unaligned",
+	[PFCE_FB_TOO_BIG]	= "too_big",
+	[PFCE_FB_STOPPED]	= "stopped",
+};
+
 /* State of a software ring slot. */
 enum pfce_sr_state {
 	SR_FREE = 0,	/* unused */
@@ -179,7 +200,13 @@ struct pfce_sw_req {
  * @reaped: requests completed from the watermark
  * @enospc: times the producer found the ring full and asked for a retry
  * @slot_busy: times the producer found its slot still in use
- * @push_rt: successful round-trips per bucket, bucketed by pfce_lat_bucket().
+ * @fallback: requests served in software, counted per pfce_fb_reason
+ * @push_rt: successful round-trips per bucket, bucketed by pfce_lat_bucket()
+ *
+ * @fallback says how much of the traffic the engine never saw, and the
+ * breakdown says whether that is worth acting on: "unaligned" and "too_big"
+ * are properties of what the caller submits, while "no_key" points at the
+ * eight key slots and "stopped" only moves across a suspend.
  *
  * @push_rt is what says whether the transport is worth attention. Measured on
  * dm-crypt at a 4 KB sector, the round-trip is around 11 us and the pushes
@@ -210,6 +237,7 @@ struct pfce_stats {
 	u64 reaped;
 	atomic64_t enospc;
 	atomic64_t slot_busy;
+	atomic64_t fallback[PFCE_FB_REASONS];
 };
 
 /**
@@ -392,6 +420,7 @@ struct pfce_cipher_ctx {
  * struct pfce_cipher_req_ctx - per-request state
  * @fallback_req: request used when running on @fallback
  * @use_fallback: true when this request must not be offloaded
+ * @fb_reason: why it must not, valid only when @use_fallback is set
  * @encrypt: direction of the request
  *
  * @fallback_req must stay last: the transform reserves extra room behind it for
@@ -399,6 +428,7 @@ struct pfce_cipher_ctx {
  */
 struct pfce_cipher_req_ctx {
 	bool use_fallback;
+	enum pfce_fb_reason fb_reason;
 	bool encrypt;
 	struct skcipher_request fallback_req;
 };
@@ -982,6 +1012,8 @@ static int pfce_fallback_crypt(struct skcipher_request *req)
 	struct pfce_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
 	struct pfce_cipher_req_ctx *rctx = skcipher_request_ctx(req);
 
+	atomic64_inc(&ctx->pfce->stats.fallback[rctx->fb_reason]);
+
 	skcipher_request_set_tfm(&rctx->fallback_req, ctx->fallback);
 	skcipher_request_set_callback(&rctx->fallback_req, req->base.flags,
 				      NULL, NULL);
@@ -1114,11 +1146,18 @@ static int pfce_skcipher_crypt(struct skcipher_request *req, bool encrypt)
 	/*
 	 * Fall back when the engine cannot serve the request: no key installed,
 	 * a length that is not a whole number of blocks, or a payload beyond
-	 * what one descriptor can describe.
+	 * what one descriptor can describe. The reason is recorded so the
+	 * report can say which of them is costing the offload.
 	 */
-	rctx->use_fallback = !ctx->key_valid ||
-			     !IS_ALIGNED(req->cryptlen, AES_BLOCK_SIZE) ||
-			     req->cryptlen > PFCE_MAX_BUFFER_SIZE;
+	rctx->use_fallback = true;
+	if (!ctx->key_valid)
+		rctx->fb_reason = PFCE_FB_NO_KEY;
+	else if (!IS_ALIGNED(req->cryptlen, AES_BLOCK_SIZE))
+		rctx->fb_reason = PFCE_FB_UNALIGNED;
+	else if (req->cryptlen > PFCE_MAX_BUFFER_SIZE)
+		rctx->fb_reason = PFCE_FB_TOO_BIG;
+	else
+		rctx->use_fallback = false;
 
 	ret = crypto_transfer_skcipher_request_to_engine(ctx->pfce->engine, req);
 
@@ -1127,8 +1166,10 @@ static int pfce_skcipher_crypt(struct skcipher_request *req, bool encrypt)
 	 * refusing the request. Serve it from the fallback, which is what keeps
 	 * the algorithm usable while the hardware is not there.
 	 */
-	if (ret == -ESHUTDOWN)
+	if (ret == -ESHUTDOWN) {
+		rctx->fb_reason = PFCE_FB_STOPPED;
 		return pfce_fallback_crypt(req);
+	}
 
 	return ret;
 }
@@ -1331,6 +1372,7 @@ static int pfce_stats_show(struct seq_file *sf, void *data)
 	struct pfce_dev *pfce = sf->private;
 	u64 pushes = pfce->stats.pushes;
 	u64 requests = 0;
+	u64 fallback = 0;
 	u32 i;
 
 	seq_printf(sf, "credit\t\t%u\n", pfce->inflight.credit);
@@ -1341,6 +1383,26 @@ static int pfce_stats_show(struct seq_file *sf, void *data)
 	seq_printf(sf, "enospc\t\t%lld\n", atomic64_read(&pfce->stats.enospc));
 	seq_printf(sf, "slot_busy\t%lld\n",
 		   atomic64_read(&pfce->stats.slot_busy));
+
+	for (i = 0; i < PFCE_FB_REASONS; i++)
+		fallback += atomic64_read(&pfce->stats.fallback[i]);
+
+	seq_printf(sf, "fallback\t%llu\n", fallback);
+
+	/*
+	 * Broken down because the total says only how much the engine never
+	 * saw, not whether anything can be done about it. Empty reasons are
+	 * skipped so the ones that are actually firing stand out.
+	 */
+	for (i = 0; i < PFCE_FB_REASONS; i++) {
+		u64 n = atomic64_read(&pfce->stats.fallback[i]);
+
+		if (!n)
+			continue;
+
+		seq_printf(sf, "  %-9s\t%llu\t%llu%%\n",
+			   pfce_fb_reason_name[i], n, n * 100 / fallback);
+	}
 
 	for (i = 1; i <= PFCE_BATCH_SIZE; i++)
 		requests += i * pfce->stats.push_depth[i];
@@ -1406,6 +1468,7 @@ static ssize_t pfce_stats_write(struct file *file, const char __user *buf,
 {
 	struct seq_file *sf = file->private_data;
 	struct pfce_dev *pfce = sf->private;
+	u32 i;
 
 	memset(pfce->stats.push_depth, 0, sizeof(pfce->stats.push_depth));
 	memset(pfce->stats.push_rt, 0, sizeof(pfce->stats.push_rt));
@@ -1414,6 +1477,9 @@ static ssize_t pfce_stats_write(struct file *file, const char __user *buf,
 	pfce->stats.reaped = 0;
 	atomic64_set(&pfce->stats.enospc, 0);
 	atomic64_set(&pfce->stats.slot_busy, 0);
+
+	for (i = 0; i < PFCE_FB_REASONS; i++)
+		atomic64_set(&pfce->stats.fallback[i], 0);
 
 	return count;
 }
