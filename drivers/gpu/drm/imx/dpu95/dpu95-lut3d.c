@@ -169,7 +169,8 @@ void dpu95_l3_hw_init(struct dpu95_soc *dpu, unsigned int index)
 
 int dpu95_l3_init(struct dpu95_soc *dpu, unsigned int index,
 		  unsigned int id, enum dpu95_unit_type type,
-		  unsigned long unused, unsigned long base)
+		  unsigned long aux_base, unsigned long base,
+		  unsigned long dpu_base)
 {
 	struct dpu95_lut3d *l3;
 
