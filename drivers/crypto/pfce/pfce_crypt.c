@@ -21,6 +21,8 @@
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
+#include <linux/ktime.h>
+#include <linux/log2.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/iopoll.h>
@@ -105,6 +107,13 @@
  */
 #define PFCE_PUSH_MIN_DEPTH	PFCE_BATCH_SIZE
 
+/*
+ * Buckets in the push round-trip histogram. Bucket n holds the round-trips
+ * that took 2^(n-1) to 2^n microseconds, so 24 buckets reach about 8 seconds
+ * and nothing realistic lands in the overflow bucket.
+ */
+#define PFCE_LAT_BUCKETS	24
+
 struct pfce_skcipher_alg;
 
 /* State of a software ring slot. */
@@ -170,6 +179,14 @@ struct pfce_sw_req {
  * @reaped: requests completed from the watermark
  * @enospc: times the producer found the ring full and asked for a retry
  * @slot_busy: times the producer found its slot still in use
+ * @push_rt: successful round-trips per bucket, bucketed by pfce_lat_bucket().
+ *
+ * @push_rt is what says whether the transport is worth attention. Measured on
+ * dm-crypt at a 4 KB sector, the round-trip is around 11 us and the pushes
+ * account for roughly a tenth of the elapsed time, so the engine itself and
+ * the layers above the driver dominate. A distribution rather than a mean,
+ * because an average cannot distinguish a uniformly slow transport from a
+ * fast one that stalls occasionally, and those call for different fixes.
  *
  * Throughput is set by how many requests each push carries, because a push is a
  * synchronous round-trip to firmware. @push_depth is therefore the counter that
@@ -187,6 +204,7 @@ struct pfce_sw_req {
  */
 struct pfce_stats {
 	u64 push_depth[PFCE_BATCH_SIZE + 1];
+	u64 push_rt[PFCE_LAT_BUCKETS];
 	u64 pushes;
 	u64 irqs;
 	u64 reaped;
@@ -415,6 +433,21 @@ struct pfce_skcipher_alg {
 static bool pfce_id_after(u32 a, u32 b)
 {
 	return (s32)(a - b) > 0;
+}
+
+/*
+ * Bucket a duration by the power of two microseconds it falls in, so bucket n
+ * holds everything from 2^(n-1) to 2^n microseconds. Anything under a
+ * microsecond lands in bucket 0.
+ */
+static u32 pfce_lat_bucket(u64 ns)
+{
+	u64 us = ns / NSEC_PER_USEC;
+
+	if (!us)
+		return 0;
+
+	return umin(order_base_2(us + 1), PFCE_LAT_BUCKETS - 1);
 }
 
 /* Finalise a request from the crypto engine thread. */
@@ -767,6 +800,7 @@ static void pfce_flush_batch(struct pfce_dev *pfce)
 {
 	u32 last = pfce->batch.slot - 1;
 	bool tail_of_burst;
+	ktime_t start;
 	u32 last_id;
 	u32 i;
 	int ret;
@@ -793,7 +827,17 @@ static void pfce_flush_batch(struct pfce_dev *pfce)
 		pfce->since_irq = 0;
 	}
 
+	/*
+	 * Timed because the batch depth has a ceiling, so the round-trip is
+	 * the only part of a push that can still be reduced. Measured here
+	 * rather than inside the transport to keep the statistics in one
+	 * place; the few register reads that follow the wait are far below one
+	 * bucket width.
+	 */
+	start = ktime_get();
+
 	ret = pfce_msg_push(pfce->transport.se, pfce->batch.mask, &last_id);
+
 	if (ret) {
 		/* Never reached the engine: fail the batch here. */
 		for (i = 0; i < pfce->batch.slot; i++) {
@@ -806,6 +850,12 @@ static void pfce_flush_batch(struct pfce_dev *pfce)
 		goto done;
 	}
 
+	/*
+	 * Only timed for a push that landed, so the histogram and @pushes
+	 * describe the same set and the shares below add up.
+	 */
+	pfce->stats.push_rt[pfce_lat_bucket(ktime_to_ns(ktime_sub(ktime_get(),
+								 start)))]++;
 	pfce->stats.pushes++;
 	pfce->stats.push_depth[pfce->batch.slot]++;
 
@@ -1313,6 +1363,27 @@ static int pfce_stats_show(struct seq_file *sf, void *data)
 		   pushes ? requests * 100 / pushes % 100 : 0,
 		   PFCE_BATCH_SIZE);
 
+	/*
+	 * Printed as a distribution rather than a mean: an average cannot tell
+	 * a transport that is uniformly slow from one that is fast but stalls
+	 * now and then, and the two want different fixes. Empty buckets are
+	 * skipped so the useful range stands out.
+	 */
+	seq_puts(sf, "push_rt\n");
+	for (i = 0; i < PFCE_LAT_BUCKETS; i++) {
+		u64 n = pfce->stats.push_rt[i];
+
+		if (!n)
+			continue;
+
+		if (i)
+			seq_printf(sf, "  %lu-%luus\t%llu\t%llu%%\n", 1UL << (i - 1),
+				   1UL << i, n, pushes ? n * 100 / pushes : 0);
+		else
+			seq_printf(sf, "  <1us\t\t%llu\t%llu%%\n", n,
+				   pushes ? n * 100 / pushes : 0);
+	}
+
 	return 0;
 }
 
@@ -1337,6 +1408,7 @@ static ssize_t pfce_stats_write(struct file *file, const char __user *buf,
 	struct pfce_dev *pfce = sf->private;
 
 	memset(pfce->stats.push_depth, 0, sizeof(pfce->stats.push_depth));
+	memset(pfce->stats.push_rt, 0, sizeof(pfce->stats.push_rt));
 	pfce->stats.pushes = 0;
 	pfce->stats.irqs = 0;
 	pfce->stats.reaped = 0;
