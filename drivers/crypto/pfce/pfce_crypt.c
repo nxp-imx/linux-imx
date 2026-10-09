@@ -55,6 +55,19 @@
 #define PFCE_SW_FIFO_DEPTH	512
 
 /*
+ * Requests between completion doorbells. The engine keeps a running count of
+ * what it has finished, so a doorbell is only needed often enough to bound how
+ * long a finished request waits to be noticed, not once per request.
+ */
+#define PFCE_IRQ_COALESCE	252
+
+/*
+ * A descriptor carries 32-bit addresses, so anything at or above this cannot be
+ * named to the engine directly.
+ */
+#define PFCE_4G_BOUNDARY	0x100000000ULL
+
+/*
  * Credit cap to use when firmware does not report a usable FIFO depth.
  */
 #define PFCE_HW_FIFO_DEPTH	256
@@ -132,6 +145,7 @@ struct pfce_sw_req {
  * @hw_fifo_depth: depth of the engine internal request FIFO
  * @sw_ring: software request ring
  * @batch: descriptors staged in the MU packing area, not yet pushed
+ * @since_irq: requests staged since one last asked for a doorbell
  * @inflight: requests handed to the engine, awaiting completion
  * @consumer: single-threaded worker draining the ring
  * @next_keyslot: next engine key slot to hand out
@@ -167,8 +181,15 @@ struct pfce_dev {
 	struct {
 		u32 slot;	/* next packing slot to fill */
 		u32 mask;	/* slots filled so far */
+		bool has_irq;	/* one of them asks for a doorbell */
 		struct pfce_sw_req *sr[PFCE_BATCH_SIZE];
 	} batch;
+
+	/*
+	 * Runs across batches, so it is not part of the staging state: the point
+	 * is to space doorbells out over the request stream as a whole.
+	 */
+	u32 since_irq;
 
 	/*
 	 * Requests the engine has been given but has not finished. The ring is
@@ -339,6 +360,12 @@ static int pfce_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
  * output buffer, so a scatterlist that does not map to a single segment is
  * copied through the per-slot bounce buffers instead.
  */
+/* True when the engine can name this buffer in a descriptor. */
+static bool pfce_addressable(dma_addr_t addr, u32 len)
+{
+	return (u64)addr + len <= PFCE_4G_BOUNDARY;
+}
+
 static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr,
 			    struct skcipher_request *req)
 {
@@ -375,7 +402,9 @@ static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr,
 		}
 	}
 
-	if (src_nents == 1 && dst_nents == 1) {
+	if (src_nents == 1 && dst_nents == 1 &&
+	    pfce_addressable(sg_dma_address(req->src), req->cryptlen) &&
+	    pfce_addressable(sg_dma_address(req->dst), req->cryptlen)) {
 		sr->src_nents = src_nents;
 		sr->dst_nents = dst_nents;
 		sr->src_dma = sg_dma_address(req->src);
@@ -385,8 +414,9 @@ static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr,
 	}
 
 	/*
-	 * Fragmented: the mappings are of no use, so drop them and gather the
-	 * payload into the buffers that are already mapped and contiguous.
+	 * Either fragmented or out of the engine's reach, so the mappings are of
+	 * no use. Drop them and gather the payload into the buffers that are
+	 * already mapped, contiguous and known to be addressable.
 	 */
 	if (sr->inplace) {
 		dma_unmap_sg(pfce->dev, req->src, src_nents, DMA_BIDIRECTIONAL);
@@ -480,11 +510,19 @@ static bool pfce_stage_one(struct pfce_dev *pfce)
 	}
 
 	/*
-	 * Ask for the doorbell on the last descriptor of the batch only: the
-	 * engine finishes them in order, so one doorbell covers the whole batch.
+	 * Space doorbells out across the request stream. Correctness does not
+	 * depend on where they land, because completion is decided by the id
+	 * firmware publishes, so this only trades how promptly a finished
+	 * request is noticed against how often the engine interrupts.
 	 */
-	flag = pfce->batch.slot == PFCE_BATCH_SIZE - 1 ? PFCE_FLAG_POP_IRQ :
-							PFCE_FLAG_POP;
+	if (pfce->since_irq >= PFCE_IRQ_COALESCE) {
+		flag = PFCE_FLAG_POP_IRQ;
+		pfce->batch.has_irq = true;
+		pfce->since_irq = 0;
+	} else {
+		flag = PFCE_FLAG_POP;
+		pfce->since_irq++;
+	}
 
 	pfce_msg_aes_pack(&pfce->transport.mu, PFCE_AES_CHAIN_CBC, sr->encrypt,
 			  sr->key_slot, sr->req->iv, sr->src_dma, sr->dst_dma,
@@ -502,6 +540,7 @@ static bool pfce_stage_one(struct pfce_dev *pfce)
 static void pfce_flush_batch(struct pfce_dev *pfce)
 {
 	u32 last = pfce->batch.slot - 1;
+	bool tail_of_burst;
 	u32 last_id;
 	u32 i;
 	int ret;
@@ -510,11 +549,23 @@ static void pfce_flush_batch(struct pfce_dev *pfce)
 		return;
 
 	/*
-	 * A batch that is not full has no descriptor carrying the doorbell yet,
-	 * so put it on the last one that is staged.
+	 * With doorbells spaced out, a batch may carry none at all. That is fine
+	 * while more requests are coming, since a later one will ask for it, but
+	 * the last batch of a burst would have nothing left to prompt the engine
+	 * and its requests would sit unnoticed. Force one onto the final
+	 * descriptor when nothing else is waiting to be staged.
 	 */
-	if (last != PFCE_BATCH_SIZE - 1)
+	scoped_guard(spinlock_irqsave, &pfce->lock)
+		tail_of_burst = !pfce->batch.has_irq && !pfce->sw_ring.count;
+
+	/*
+	 * A request queued just after this reads the count will queue the worker
+	 * itself, so the doorbell it needs is still arranged either way.
+	 */
+	if (tail_of_burst) {
 		pfce_msg_set_irq(&pfce->transport.mu, last);
+		pfce->since_irq = 0;
+	}
 
 	ret = pfce_msg_push(pfce->transport.se, pfce->batch.mask, &last_id);
 	if (ret) {
@@ -550,6 +601,7 @@ static void pfce_flush_batch(struct pfce_dev *pfce)
 done:
 	pfce->batch.slot = 0;
 	pfce->batch.mask = 0;
+	pfce->batch.has_irq = false;
 }
 
 /*
