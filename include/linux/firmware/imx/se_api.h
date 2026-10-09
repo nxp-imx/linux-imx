@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0+ */
 /*
- * Copyright 2024 NXP
+ * Copyright 2024-2026 NXP
  */
 
 #ifndef __SE_API_H__
 #define __SE_API_H__
 
+#include <linux/kconfig.h>
 #include <linux/types.h>
 
 #define SOC_ID_OF_IMX8ULP		0x084D
@@ -36,5 +37,34 @@ int imx_se_voltage_change_req(void *se_if_data, void *regulator_soc_reg,
 			      int new_uV, int tol_uV);
 int imx_se_read_fuse(void *se_if_data,
 		     uint16_t fuse_id, u32 *value);
+
+#if IS_ENABLED(CONFIG_CRYPTO_DEV_PFCE)
+
+/**
+ * struct pfce_fw_info - capabilities reported by the PFCE firmware
+ * @version_major: firmware major version
+ * @version_minor: firmware minor version
+ * @version_patch: firmware patch version
+ * @fifo_entries: depth of the engine internal request FIFO
+ */
+struct pfce_fw_info {
+	u8 version_major;
+	u8 version_minor;
+	u8 version_patch;
+	u32 fifo_entries;
+};
+
+/*
+ * Control messages of the PFCE crypto service. The handle is the one
+ * imx_get_se_data_info() returns for the interface that service runs on.
+ */
+int pfce_msg_service_open(void *se_data);
+void pfce_msg_service_close(void *se_data);
+int pfce_msg_get_info(void *se_data, struct pfce_fw_info *info);
+int pfce_msg_load_key(void *se_data, u32 keyslot, const u8 *key,
+		      unsigned int keylen);
+int pfce_msg_push(void *se_data, u8 mask, u32 *last_id);
+
+#endif /* CONFIG_CRYPTO_DEV_PFCE */
 
 #endif /* __SE_API_H__ */
