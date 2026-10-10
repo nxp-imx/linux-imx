@@ -37,17 +37,29 @@ struct dpu95_lut3d {
 	unsigned int id;
 	unsigned int index;
 	struct dpu95_soc *dpu;
+
+	unsigned int reg_offset;
 };
 
 static inline u32 dpu95_l3_read(struct dpu95_lut3d *l3, unsigned int offset)
 {
-	return readl(l3->base + offset);
+	if (l3->dpu->trusty_dev)
+		return trusty_fast_call32(l3->dpu->trusty_dev,
+					  SMC_IMX_DPU_REG_GET,
+					  l3->reg_offset, offset, 0);
+	else
+		return readl(l3->base + offset);
 }
 
 static inline void dpu95_l3_write(struct dpu95_lut3d *l3,
 				  unsigned int offset, u32 value)
 {
-	writel(value, l3->base + offset);
+	if (l3->dpu->trusty_dev)
+		trusty_fast_call32(l3->dpu->trusty_dev,
+				   SMC_IMX_DPU_REG_SET,
+				   l3->reg_offset, offset, value);
+	else
+		writel(value, l3->base + offset);
 }
 
 static inline void dpu95_l3_write_mask(struct dpu95_lut3d *l3,
@@ -179,6 +191,7 @@ int dpu95_l3_init(struct dpu95_soc *dpu, unsigned int index,
 		return -ENOMEM;
 
 	dpu->l3[index] = l3;
+	l3->reg_offset = base - dpu_base;
 
 	l3->base = devm_ioremap(dpu->dev, base, SZ_16K);
 	if (!l3->base)
