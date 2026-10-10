@@ -771,6 +771,29 @@ virtio_media_process_dqbuf_event(struct virtio_media *vv,
 
 		dqbuf = queue->buffers[dqbuf_evt->buffer.index];
 
+		if (!list_empty(&dqbuf->list) ||
+		    (dqbuf->buffer.flags & V4L2_BUF_FLAG_DONE)) {
+			v4l2_err(&vv->v4l2_dev,
+				 "duplicate dqbuf event for buffer %d on queue %d, dropping\n",
+				 dqbuf_evt->buffer.index, queue_type);
+			return;
+		}
+
+		/*
+		 * Validate the event itself before copying any of it into
+		 * driver state, so a malformed event cannot leave a
+		 * half-applied host payload (e.g. a stray DONE flag) wedging
+		 * the buffer slot.
+		 */
+		if (V4L2_TYPE_IS_MULTIPLANAR(queue_type) &&
+		    dqbuf_evt->buffer.length > VIDEO_MAX_PLANES) {
+			v4l2_err(&vv->v4l2_dev,
+				 "invalid number of planes %d for buffer %d on queue %d\n",
+				 dqbuf_evt->buffer.length,
+				 dqbuf_evt->buffer.index, queue_type);
+			return;
+		}
+
 		/*
 		 * Preserve the 'm' union that was passed to us during QBUF so
 		 * userspace gets back the information it submitted.
@@ -779,11 +802,6 @@ virtio_media_process_dqbuf_event(struct virtio_media *vv,
 		memcpy(&dqbuf->buffer, &dqbuf_evt->buffer, sizeof(dqbuf->buffer));
 		dqbuf->buffer.m = buffer_m;
 		if (V4L2_TYPE_IS_MULTIPLANAR(dqbuf->buffer.type)) {
-			if (dqbuf->buffer.length > VIDEO_MAX_PLANES) {
-				v4l2_err(&vv->v4l2_dev,
-					 "invalid number of planes received from host for a multiplanar buffer\n");
-				return;
-			}
 			for (i = 0; i < dqbuf->buffer.length; i++) {
 				plane_m = dqbuf->planes[i].m;
 				memcpy(&dqbuf->planes[i], &dqbuf_evt->planes[i],
@@ -792,7 +810,7 @@ virtio_media_process_dqbuf_event(struct virtio_media *vv,
 			}
 		}
 
-		/* Set the DONE flag as the buffer is waiting for being dequeued. */
+		dqbuf->buffer.flags &= ~V4L2_BUF_FLAG_QUEUED;
 		dqbuf->buffer.flags |= V4L2_BUF_FLAG_DONE;
 
 		list_add_tail(&dqbuf->list, &queue->pending_dqbufs);

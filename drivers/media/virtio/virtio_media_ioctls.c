@@ -780,6 +780,7 @@ virtio_media_realloc_buffers(struct virtio_media_buffer **old_buffers,
 			kvfree(buffers);
 			return NULL;
 		}
+		INIT_LIST_HEAD(&buffers[i]->list);
 	}
 
 	return buffers;
@@ -816,7 +817,7 @@ static void virtio_media_clear_queue_locked(struct virtio_media_queue_state *que
 		struct virtio_media_buffer *dqbuf =
 			list_entry(p, struct virtio_media_buffer, list);
 
-		list_del(&dqbuf->list);
+		list_del_init(&dqbuf->list);
 	}
 
 	/* All buffers are now dequeued. */
@@ -1492,6 +1493,23 @@ static int virtio_media_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
 
 	buffer = queue->buffers[b->index];
 
+	scoped_guard(mutex, &session->queues_lock) {
+		if (buffer->buffer.flags &
+		    (V4L2_BUF_FLAG_QUEUED | V4L2_BUF_FLAG_DONE)) {
+			struct video_device *video_dev = video_devdata(file);
+			struct virtio_media *vv = to_virtio_media(video_dev);
+
+			v4l2_err(&vv->v4l2_dev,
+				 "fail to qbuf buffer[%d] flags 0x%x\n",
+				 b->index, buffer->buffer.flags);
+			return -EINVAL;
+		}
+
+		old_flags = buffer->buffer.flags;
+		buffer->buffer.flags = V4L2_BUF_FLAG_QUEUED;
+		queue->queued_bufs += 1;
+	}
+
 	/*
 	 * Prepare the buffer if it was not already PREPARE_BUF'd. This records
 	 * the `m` union and binds any dma-buf planes; if it was prepared the
@@ -1499,10 +1517,7 @@ static int virtio_media_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
 	 */
 	ret = __virtio_media_buf_prepare(vfh, b);
 	if (ret)
-		return ret;
-
-	old_flags = buffer->buffer.flags;
-	buffer->buffer.flags = V4L2_BUF_FLAG_QUEUED;
+		goto err_unclaim;
 
 	/*
 	 * The buffer memory is a host buffer mapped into the guest
@@ -1511,26 +1526,9 @@ static int virtio_media_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
 	 */
 	virtio_media_sync_buffer(session, b->type, b->index, DMA_TO_DEVICE);
 
-	scoped_guard(mutex, &session->queues_lock)
-		queue->queued_bufs += 1;
 	ret = virtio_media_send_buffer_ioctl(vfh, VIDIOC_QBUF, b);
-	if (ret) {
-		/* Rollback the previous flags as the buffer is not queued. */
-		buffer->buffer.flags = old_flags;
-		scoped_guard(mutex, &session->queues_lock)
-			queue->queued_bufs -= 1;
-		/*
-		 * The QBUF was rejected, so the buffer never entered the
-		 * device's queue: return it to the unprepared state (as
-		 * videobuf2 does when __buf_prepare/qbuf fails). This matters
-		 * for V4L2_MEMORY_DMABUF, where the index is only a slot and a
-		 * retry may carry a different dma-buf fd; re-running prepare
-		 * next time rebinds the planes instead of reusing a stale
-		 * binding.
-		 */
-		buffer->prepared = false;
-		return ret;
-	}
+	if (ret)
+		goto err_unclaim;
 
 	/*
 	 * Diagnostic counter only. Written solely from this ioctl context
@@ -1543,6 +1541,23 @@ static int virtio_media_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
 	virtio_media_fill_buffer_prepared(buffer, b);
 
 	return 0;
+
+err_unclaim:
+	scoped_guard(mutex, &session->queues_lock) {
+		/*
+		 * The host can complete the buffer while the command is still
+		 * in flight (typically a response lost to the timeout). Its
+		 * completion is authoritative and already accounted for, so
+		 * only unclaim a buffer the worker has not taken.
+		 */
+		if (list_empty(&buffer->list) &&
+		    !(buffer->buffer.flags & V4L2_BUF_FLAG_DONE)) {
+			buffer->buffer.flags = old_flags;
+			queue->queued_bufs -= 1;
+		}
+	}
+	buffer->prepared = false;
+	return ret;
 }
 
 static int virtio_media_dqbuf(struct file *file, void *fh,
@@ -1597,7 +1612,9 @@ static int virtio_media_dqbuf(struct file *file, void *fh,
 			dqbuf = list_first_entry(buffer_queue,
 						 struct virtio_media_buffer,
 						 list);
-			list_del(&dqbuf->list);
+			list_del_init(&dqbuf->list);
+			dqbuf->buffer.flags &=
+				~(V4L2_BUF_FLAG_QUEUED | V4L2_BUF_FLAG_DONE);
 		}
 	}
 	if (!dqbuf)
@@ -1610,9 +1627,6 @@ static int virtio_media_dqbuf(struct file *file, void *fh,
 	 */
 	virtio_media_sync_buffer(session, b->type, dqbuf->buffer.index,
 				 DMA_FROM_DEVICE);
-
-	/* Clear the DONE flag as the buffer is now being dequeued. */
-	dqbuf->buffer.flags &= ~V4L2_BUF_FLAG_DONE;
 
 	/*
 	 * The buffer leaves the driver's hands: it must be prepared again
