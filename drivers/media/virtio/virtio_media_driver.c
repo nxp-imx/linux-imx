@@ -762,10 +762,18 @@ virtio_media_process_dqbuf_event(struct virtio_media *vv,
 	 * and dereference a freed buffer or index out of bounds.
 	 */
 	scoped_guard(mutex, &session->queues_lock) {
+		if (!queue->streaming) {
+			dev_dbg(vv->v4l2_dev.dev,
+				"dqbuf event for buffer %d on streamed-off queue %d, dropping\n",
+				dqbuf_evt->buffer.index, queue_type);
+			return;
+		}
+
 		if (dqbuf_evt->buffer.index >= queue->allocated_bufs) {
 			v4l2_err(&vv->v4l2_dev,
-				 "invalid buffer ID %d for queue %d in dqbuf event",
-				 dqbuf_evt->buffer.index, dqbuf_evt->buffer.type);
+				 "invalid buffer ID %d for queue %d in dqbuf event, total %zu\n",
+				 dqbuf_evt->buffer.index, queue_type,
+				 queue->allocated_bufs);
 			return;
 		}
 
@@ -814,7 +822,8 @@ virtio_media_process_dqbuf_event(struct virtio_media *vv,
 		dqbuf->buffer.flags |= V4L2_BUF_FLAG_DONE;
 
 		list_add_tail(&dqbuf->list, &queue->pending_dqbufs);
-		queue->queued_bufs -= 1;
+		if (queue->queued_bufs)
+			queue->queued_bufs -= 1;
 		queue->dqbuf_count += 1;
 	}
 
@@ -886,8 +895,11 @@ process_bufs:
 			 * Flag the session as errored and wake up any poller so
 			 * it can report EPOLLERR. The session is torn down when
 			 * user-space closes the file descriptor.
+			 *
+			 * Written without queues_lock, so pair with the
+			 * READ_ONCE() readers in poll() and DQBUF.
 			 */
-			session->error = true;
+			WRITE_ONCE(session->error, true);
 			wake_up(&session->dqbuf_wait);
 			break;
 
@@ -1076,7 +1088,7 @@ static __poll_t virtio_media_device_poll(struct file *file, poll_table *wait)
 	poll_wait(file, &session->fh.wait, wait);
 
 	scoped_guard(mutex, &session->queues_lock) {
-		if (session->error) {
+		if (READ_ONCE(session->error)) {
 			rc |= EPOLLERR;
 		} else {
 			if (req_events & (EPOLLOUT | EPOLLWRNORM | EPOLLIN | EPOLLRDNORM)) {
