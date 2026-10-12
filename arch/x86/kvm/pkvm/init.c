@@ -6,6 +6,7 @@
 #include "../x86.h"
 #include "early_alloc.h"
 #include "fpu.h"
+#include "gsmi.h"
 #include "init.h"
 #include "lapic.h"
 #include "memory.h"
@@ -248,6 +249,10 @@ static int initialize_global(struct pkvm_mem_info infos[], int nr_infos)
 	 */
 	kvm_init_xstate_sizes();
 
+	ret = pkvm_init_gsmi();
+	if (ret)
+		return ret;
+
 	if (hyp_iommu_init) {
 		ret = hyp_iommu_init();
 		if (ret)
@@ -297,6 +302,14 @@ int pkvm_init(struct pkvm_mem_info infos[], int nr_infos)
 		return ret;
 
 	ret = pkvm_init_percpu_fpu();
+	if (ret)
+		return ret;
+
+	/*
+	 * Must be called after fpu initialization, as the latter affects
+	 * the fpu related bits in the supported cpuid leaves.
+	 */
+	ret = pkvm_init_cpuid();
 	if (ret)
 		return ret;
 

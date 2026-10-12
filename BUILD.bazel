@@ -240,6 +240,7 @@ filegroup(
         "gki/aarch64/symbols/mtk",
         "gki/aarch64/symbols/oplus",
         "gki/aarch64/symbols/pixel",
+        "gki/aarch64/symbols/pixel_watch",
         "gki/aarch64/symbols/qcom",
         "gki/aarch64/symbols/trusty",
         "gki/aarch64/symbols/type_visibility",

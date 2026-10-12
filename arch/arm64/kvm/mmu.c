@@ -1738,9 +1738,8 @@ static int __pkvm_pin_user_pages(struct kvm *kvm, struct kvm_memory_slot *memslo
 	if (!pages)
 		return -ENOMEM;
 
-	mmap_read_lock(mm);
+	mmap_assert_locked(mm);
 	ret = pin_user_pages(hva, nr_pages, flags, pages);
-	mmap_read_unlock(mm);
 
 	if (ret == -EHWPOISON) {
 		kvm_send_hwpoison_signal(hva, PAGE_SHIFT);
@@ -2154,10 +2153,13 @@ static int pkvm_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa, size_t s
 	if (nr_pages < 0)
 		return nr_pages;
 
+	mmap_read_lock(mm);
 	ret = __pkvm_pin_user_pages(kvm, memslot, gfn, nr_pages, &pages);
 	if (ret == -EHWPOISON) {
+		mmap_read_unlock(mm);
 		return 0;
 	} else if (ret == -EREMOTEIO) {
+		mmap_read_unlock(mm);
 		/*
 		 * pKVM relies on pinning the page then getting the pfn from there to map it,
 		 * However, to avoid adding overhead on the hot path with checking pfn first,
@@ -2174,10 +2176,13 @@ static int pkvm_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa, size_t s
 			goto free_pages;
 		goto topup;
 	} else if (ret) {
+		mmap_read_unlock(mm);
 		return ret;
 	}
 
 	ret = __pkvm_pages_to_ppages(kvm, memslot, gfn, &nr_pages, pages, &ppages);
+	mmap_read_unlock(mm);
+
 	if (ret) {
 		unpin_user_pages(pages, nr_pages);
 		goto free_pages;
@@ -2280,7 +2285,9 @@ int __pkvm_pgtable_stage2_split(struct kvm_vcpu *vcpu, phys_addr_t ipa, size_t s
 
 	idx = srcu_read_lock(&vcpu->kvm->srcu);
 	memslot = gfn_to_memslot(vcpu->kvm, gfn);
+	mmap_read_lock(current->mm);
 	ret = __pkvm_pin_user_pages(kvm, memslot, gfn, nr_pages, &pages);
+	mmap_read_unlock(current->mm);
 	if (ret)
 		goto unlock_srcu;
 
@@ -2294,6 +2301,17 @@ int __pkvm_pgtable_stage2_split(struct kvm_vcpu *vcpu, phys_addr_t ipa, size_t s
 		unpin_user_pages(pages, nr_pages);
 		ret = 0;
 		goto end;
+	}
+
+	/*
+	 * Ensure userspace has not remapped the HVA since the huge page was
+	 * donated; every newly pinned page's PFN (HPA) must match ppage.
+	 */
+	for (p = 0; p < nr_pages; p++) {
+		if (page_to_pfn(pages[p]) != ppage->pfn + 1 + p) {
+			ret = -EFAULT;
+			goto end;
+		}
 	}
 
 	arm_smccc_1_1_hvc(KVM_HOST_SMCCC_FUNC(__pkvm_host_split_guest),
