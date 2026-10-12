@@ -200,6 +200,7 @@ struct pfce_sw_req {
  * @reaped: requests completed from the watermark
  * @enospc: times the producer found the ring full and asked for a retry
  * @slot_busy: times the producer found its slot still in use
+ * @no_key_slot: transforms that found every engine key slot taken
  * @fallback: requests served in software, counted per pfce_fb_reason
  * @push_rt: successful round-trips per bucket, bucketed by pfce_lat_bucket()
  *
@@ -237,6 +238,7 @@ struct pfce_stats {
 	u64 reaped;
 	atomic64_t enospc;
 	atomic64_t slot_busy;
+	atomic64_t no_key_slot;
 	atomic64_t fallback[PFCE_FB_REASONS];
 };
 
@@ -565,6 +567,7 @@ static int pfce_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
 			 * because it is silent otherwise, and it caps how many
 			 * transforms can be offloaded at once.
 			 */
+			atomic64_inc(&pfce->stats.no_key_slot);
 			dev_dbg(pfce->dev, "no free key slot, using fallback\n");
 			return 0;
 		}
@@ -1373,6 +1376,7 @@ static int pfce_stats_show(struct seq_file *sf, void *data)
 	u64 pushes = pfce->stats.pushes;
 	u64 requests = 0;
 	u64 fallback = 0;
+	u32 used, dirty;
 	u32 i;
 
 	seq_printf(sf, "credit\t\t%u\n", pfce->inflight.credit);
@@ -1383,6 +1387,24 @@ static int pfce_stats_show(struct seq_file *sf, void *data)
 	seq_printf(sf, "enospc\t\t%lld\n", atomic64_read(&pfce->stats.enospc));
 	seq_printf(sf, "slot_busy\t%lld\n",
 		   atomic64_read(&pfce->stats.slot_busy));
+
+	/*
+	 * Derived from the allocator rather than counted alongside it, so the
+	 * two cannot disagree. @no_key_slot is the one worth watching: it says
+	 * a transform was denied offload because all eight were taken.
+	 */
+	scoped_guard(spinlock, &pfce->lock) {
+		used = bitmap_weight(pfce->key_slots, PFCE_MAX_KEY_SLOTS);
+		dirty = bitmap_weight(pfce->key_slots_dirty,
+				      PFCE_MAX_KEY_SLOTS);
+	}
+
+	seq_printf(sf, "key_slots\t%u free of %u\n",
+		   PFCE_MAX_KEY_SLOTS - used, PFCE_MAX_KEY_SLOTS);
+	if (dirty)
+		seq_printf(sf, "  leaked\t%u\n", dirty);
+	seq_printf(sf, "no_key_slot\t%lld\n",
+		   atomic64_read(&pfce->stats.no_key_slot));
 
 	for (i = 0; i < PFCE_FB_REASONS; i++)
 		fallback += atomic64_read(&pfce->stats.fallback[i]);
@@ -1477,6 +1499,7 @@ static ssize_t pfce_stats_write(struct file *file, const char __user *buf,
 	pfce->stats.reaped = 0;
 	atomic64_set(&pfce->stats.enospc, 0);
 	atomic64_set(&pfce->stats.slot_busy, 0);
+	atomic64_set(&pfce->stats.no_key_slot, 0);
 
 	for (i = 0; i < PFCE_FB_REASONS; i++)
 		atomic64_set(&pfce->stats.fallback[i], 0);
