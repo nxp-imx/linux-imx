@@ -17,6 +17,7 @@
 #include <crypto/scatterwalk.h>
 #include <linux/array_size.h>
 #include <linux/bitmap.h>
+#include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
@@ -25,6 +26,7 @@
 #include <linux/iopoll.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/seq_file.h>
 #include <linux/pm.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -161,6 +163,38 @@ struct pfce_sw_req {
 };
 
 /**
+ * struct pfce_stats - counters describing how well the engine is kept loaded
+ * @push_depth: how many pushes carried 1..PFCE_BATCH_SIZE descriptors
+ * @pushes: batches handed to the engine
+ * @irqs: completion doorbells taken
+ * @reaped: requests completed from the watermark
+ * @enospc: times the producer found the ring full and asked for a retry
+ * @slot_busy: times the producer found its slot still in use
+ *
+ * Throughput is set by how many requests each push carries, because a push is a
+ * synchronous round-trip to firmware. @push_depth is therefore the counter that
+ * matters: a distribution weighted towards 1 means the engine is being fed one
+ * request at a time and most of the batching is being wasted.
+ *
+ * @slot_busy should stay at zero: the occupancy bound is supposed to make that
+ * case impossible, and the warning that goes with it only fires once, so this
+ * is what says whether it happened again. Anything other than zero means the
+ * ring accounting is wrong and the report should not be trusted.
+ *
+ * Everything except @enospc and @slot_busy is only ever touched by the
+ * consumer, which is single-threaded, so those need no locking. The two
+ * producer-side counters are incremented from any CPU.
+ */
+struct pfce_stats {
+	u64 push_depth[PFCE_BATCH_SIZE + 1];
+	u64 pushes;
+	u64 irqs;
+	u64 reaped;
+	atomic64_t enospc;
+	atomic64_t slot_busy;
+};
+
+/**
  * struct pfce_dev - per-device state
  * @dev: backing platform device
  * @engine: crypto engine serialising requests
@@ -175,6 +209,8 @@ struct pfce_sw_req {
  * @key_slots: engine key slots currently held by a transform
  * @key_slots_dirty: slots holding a key that could not be erased
  * @key_slot_len: length of the key loaded in each slot
+ * @stats: counters for the debugfs report
+ * @debugfs: this device's debugfs directory
  * @tfms: transforms holding a key slot, so they can be reloaded after resume
  * @tfms_lock: protects @tfms
  * @lock: protects the ring indices and @key_slots
@@ -289,6 +325,9 @@ struct pfce_dev {
 	DECLARE_BITMAP(key_slots_dirty, PFCE_MAX_KEY_SLOTS);
 	u8 key_slot_len[PFCE_MAX_KEY_SLOTS];
 
+	struct pfce_stats stats;
+	struct dentry *debugfs;
+
 	struct list_head tfms;
 	struct mutex tfms_lock;	/* protects tfms */
 
@@ -395,6 +434,7 @@ static void pfce_doorbell(void *data)
 {
 	struct pfce_dev *pfce = data;
 
+	pfce->stats.irqs++;
 	queue_work(pfce->consumer.wq, &pfce->consumer.work);
 }
 
@@ -766,6 +806,9 @@ static void pfce_flush_batch(struct pfce_dev *pfce)
 		goto done;
 	}
 
+	pfce->stats.pushes++;
+	pfce->stats.push_depth[pfce->batch.slot]++;
+
 	/*
 	 * Firmware reports the id of the last request in the batch. Ids advance
 	 * by a fixed step in push order, so the rest follow by stepping back.
@@ -833,6 +876,8 @@ static void pfce_reap(struct pfce_dev *pfce)
 				sr->status_buf->error_info);
 			err = -EIO;
 		}
+
+		pfce->stats.reaped++;
 
 		req = sr->req;
 		pfce_release_slot(pfce, sr);
@@ -936,6 +981,7 @@ static int pfce_skcipher_do_one_req(struct crypto_engine *engine, void *areq)
 			 * well, so progress does not depend on another request
 			 * arriving.
 			 */
+			atomic64_inc(&pfce->stats.enospc);
 			queue_work(pfce->consumer.wq, &pfce->consumer.work);
 			return -ENOSPC;
 		}
@@ -951,6 +997,13 @@ static int pfce_skcipher_do_one_req(struct crypto_engine *engine, void *areq)
 			      "pfce: slot %u in state %d, occupancy %u\n",
 			      pfce->sw_ring.head, sr->state,
 			      pfce->sw_ring.occupancy)) {
+			/*
+			 * Counted separately from the ring-full case: that one
+			 * is ordinary backpressure, this one is a bug. The
+			 * warning above only fires once, so the counter is
+			 * what shows whether it kept happening.
+			 */
+			atomic64_inc(&pfce->stats.slot_busy);
 			queue_work(pfce->consumer.wq, &pfce->consumer.work);
 			return -ENOSPC;
 		}
@@ -1216,6 +1269,100 @@ static void pfce_skcipher_alg_init(struct pfce_skcipher_alg *t_alg)
 	alg->exit = pfce_cra_exit;
 
 	t_alg->skcipher.op.do_one_request = pfce_skcipher_do_one_req;
+}
+
+/*
+ * Report how well the engine is being kept loaded. The depth distribution is
+ * the useful part: a push is a synchronous round-trip, so the average number of
+ * requests per push is what bounds throughput.
+ */
+static int pfce_stats_show(struct seq_file *sf, void *data)
+{
+	struct pfce_dev *pfce = sf->private;
+	u64 pushes = pfce->stats.pushes;
+	u64 requests = 0;
+	u32 i;
+
+	seq_printf(sf, "credit\t\t%u\n", pfce->inflight.credit);
+	seq_printf(sf, "min_depth\t%u\n", pfce->min_push_depth);
+	seq_printf(sf, "pushes\t\t%llu\n", pushes);
+	seq_printf(sf, "irqs\t\t%llu\n", pfce->stats.irqs);
+	seq_printf(sf, "reaped\t\t%llu\n", pfce->stats.reaped);
+	seq_printf(sf, "enospc\t\t%lld\n", atomic64_read(&pfce->stats.enospc));
+	seq_printf(sf, "slot_busy\t%lld\n",
+		   atomic64_read(&pfce->stats.slot_busy));
+
+	for (i = 1; i <= PFCE_BATCH_SIZE; i++)
+		requests += i * pfce->stats.push_depth[i];
+
+	seq_puts(sf, "push_depth\n");
+	for (i = 1; i <= PFCE_BATCH_SIZE; i++) {
+		u64 n = pfce->stats.push_depth[i];
+
+		seq_printf(sf, "  d%u\t\t%llu\t%llu%%\n", i, n,
+			   pushes ? n * 100 / pushes : 0);
+	}
+
+	/*
+	 * Printed in hundredths rather than as a fraction: the batch size is the
+	 * ceiling, so the distance from it says how much of each round-trip is
+	 * being wasted.
+	 */
+	seq_printf(sf, "avg_depth\t%llu.%02llu of %u\n",
+		   pushes ? requests / pushes : 0,
+		   pushes ? requests * 100 / pushes % 100 : 0,
+		   PFCE_BATCH_SIZE);
+
+	return 0;
+}
+
+static int pfce_stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, pfce_stats_show, inode->i_private);
+}
+
+/*
+ * Clear the counters, so a measurement can be taken over a chosen interval
+ * rather than over the whole lifetime of the device. Any write does it; what
+ * was written is not inspected.
+ *
+ * The counters are only ever read for reporting, and a torn count would at
+ * worst misreport one sample, so this does not serialise against the consumer
+ * updating them.
+ */
+static ssize_t pfce_stats_write(struct file *file, const char __user *buf,
+				size_t count, loff_t *ppos)
+{
+	struct seq_file *sf = file->private_data;
+	struct pfce_dev *pfce = sf->private;
+
+	memset(pfce->stats.push_depth, 0, sizeof(pfce->stats.push_depth));
+	pfce->stats.pushes = 0;
+	pfce->stats.irqs = 0;
+	pfce->stats.reaped = 0;
+	atomic64_set(&pfce->stats.enospc, 0);
+	atomic64_set(&pfce->stats.slot_busy, 0);
+
+	return count;
+}
+
+static const struct file_operations pfce_stats_fops = {
+	.owner = THIS_MODULE,
+	.open = pfce_stats_open,
+	.read = seq_read,
+	.write = pfce_stats_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static void pfce_debugfs_init(struct pfce_dev *pfce)
+{
+	if (!IS_ENABLED(CONFIG_DEBUG_FS))
+		return;
+
+	pfce->debugfs = debugfs_create_dir(dev_name(pfce->dev), NULL);
+	debugfs_create_file("stats", 0644, pfce->debugfs, pfce,
+			    &pfce_stats_fops);
 }
 
 /*
@@ -1512,6 +1659,8 @@ static int pfce_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_engine_stop;
 
+	pfce_debugfs_init(pfce);
+
 	dev_info(dev, "firmware %u.%u.%u, in-flight credit %u\n",
 		 fw_info.version_major, fw_info.version_minor,
 		 fw_info.version_patch, pfce->inflight.credit);
@@ -1544,6 +1693,8 @@ static void pfce_remove(struct platform_device *pdev)
 	 * let the worker finish what it already has before the ring goes away.
 	 */
 	pfce_unregister_algs();
+	debugfs_remove_recursive(pfce->debugfs);
+
 	/*
 	 * Requests may still be in flight, and only the worker can complete
 	 * them, so let it run to the end rather than cancelling it.
