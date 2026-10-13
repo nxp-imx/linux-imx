@@ -374,7 +374,7 @@ static const struct ocotp_devtype_data imx94_ocotp_data = {
 	.reg_read = imx_ocotp_reg_read,
 	.reg_write = imx_ocotp_reg_write,
 	.size = 3296, /* 103 Banks */
-	.num_entry = 10,
+	.num_entry = 11,
 	.se_soc_id = SOC_ID_OF_IMX94,
 	.fuse_mac_addr_netc = true,
 	.increase_mac_address = true,
@@ -387,6 +387,7 @@ static const struct ocotp_devtype_data imx94_ocotp_data = {
 		{ 36, 2, FUSE_FSB  | FUSE_ECC },
 		{ 38, 14, FUSE_FSB },
 		{ 59, 1, FUSE_ELE },
+		{ 336, 152, FUSE_ELE },
 		{ 525, 2, FUSE_FSB | FUSE_ECC },
 		{ 528, 7, FUSE_FSB },
 		{ 536, 280, FUSE_FSB },
