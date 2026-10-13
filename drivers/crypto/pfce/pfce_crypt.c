@@ -197,7 +197,32 @@ struct pfce_dev {
 		struct pfce_sw_req *slot;
 		u32 head;	/* where the producer adds */
 		u32 tail;	/* where the consumer takes */
-		u32 count;	/* queued, not yet pushed */
+
+		/*
+		 * A slot passes through five stages, and the two counters
+		 * below cover different spans of that lifetime:
+		 *
+		 *   claim    map      stage     push      reap/unmap
+		 *     |       |         |         |            |
+		 *     |<--- @count ---->|         |            |
+		 *     |<------------- @occupancy ------------->|
+		 *
+		 * @count is the backlog between the producer and the consumer:
+		 * slots claimed but not yet staged into the packing area. It
+		 * is raised at claim, before the descriptor is published, so
+		 * it spans both the mapping window and the SR_QUEUED wait. The
+		 * consumer uses it to decide whether anything might be ready
+		 * to stage, and whether a burst has run out.
+		 *
+		 * @occupancy is how much of the ring is unavailable: every
+		 * slot the producer has claimed that the reaper has not yet
+		 * released. It stays raised while a request is staged, in
+		 * flight, and being unmapped -- none of which @count covers.
+		 * Admission must therefore test @occupancy; testing @count
+		 * would read a near-empty backlog as a near-empty ring.
+		 */
+		u32 count;
+		u32 occupancy;
 	} sw_ring;
 
 	/*
@@ -522,11 +547,14 @@ static void pfce_release_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 	/*
 	 * Marking the slot free is what allows the producer to claim it again,
 	 * so it has to happen under the lock the producer inspects it under, and
-	 * only once the mappings are gone.
+	 * only once the mappings are gone. Dropping the occupancy here rather
+	 * than when the descriptor left the in-flight ring is what keeps the
+	 * producer from reclaiming a slot that is still being unmapped.
 	 */
 	scoped_guard(spinlock_irqsave, &pfce->lock) {
 		sr->req = NULL;
 		sr->state = SR_FREE;
+		pfce->sw_ring.occupancy--;
 	}
 }
 
@@ -716,8 +744,10 @@ static void pfce_reap(struct pfce_dev *pfce)
 		 * the requests around it.
 		 */
 		if (sr->status_buf->status_code != PFCE_PACK_MSG_STATUS_SUCCESS) {
-			dev_err(pfce->dev, "request failed: status 0x%x\n",
-				sr->status_buf->status_code);
+			dev_err(pfce->dev,
+				"request failed: status 0x%x, error info 0x%x\n",
+				sr->status_buf->status_code,
+				sr->status_buf->error_info);
 			err = -EIO;
 		}
 
@@ -809,21 +839,35 @@ static int pfce_skcipher_do_one_req(struct crypto_engine *engine, void *areq)
 		sr = &pfce->sw_ring.slot[pfce->sw_ring.head];
 
 		/*
-		 * A slot stays claimed until its request has completed, which is
-		 * after the consumer has already dropped it from the queued
-		 * count. The state is therefore what says whether the slot is
-		 * really available, and the count only bounds how far ahead the
-		 * producer may run.
+		 * Admit against how much of the ring is in use, not against how
+		 * far ahead the producer has run. A slot stays in use from here
+		 * until the reaper has unmapped it, so the occupancy is what
+		 * says whether there is room; the queued count has already
+		 * dropped the staged and in-flight ones.
 		 */
-		if (pfce->sw_ring.count >= PFCE_SW_FIFO_DEPTH ||
-		    sr->state != SR_FREE) {
+		if (pfce->sw_ring.occupancy >= PFCE_SW_FIFO_DEPTH) {
 			/*
-			 * No slot free. Returning -ENOSPC makes the crypto
-			 * engine put the request back at the head of its queue
-			 * and retry it, which preserves order. Kick the consumer
-			 * as well, so progress does not depend on another
-			 * request arriving.
+			 * Ring full. Returning -ENOSPC makes the crypto engine
+			 * put the request back at the head of its queue and
+			 * retry it, which preserves order. Kick the consumer as
+			 * well, so progress does not depend on another request
+			 * arriving.
 			 */
+			queue_work(pfce->consumer.wq, &pfce->consumer.work);
+			return -ENOSPC;
+		}
+
+		/*
+		 * With the occupancy counted for a slot's whole lifetime, the
+		 * head cannot land on a slot that is still in use. If it does,
+		 * the accounting is wrong somewhere: say so, and back off
+		 * rather than overwrite a live descriptor, which would leave
+		 * the reaper unmapping a scatterlist this request has replaced.
+		 */
+		if (WARN_ONCE(sr->state != SR_FREE,
+			      "pfce: slot %u in state %d, occupancy %u\n",
+			      pfce->sw_ring.head, sr->state,
+			      pfce->sw_ring.occupancy)) {
 			queue_work(pfce->consumer.wq, &pfce->consumer.work);
 			return -ENOSPC;
 		}
@@ -835,6 +879,7 @@ static int pfce_skcipher_do_one_req(struct crypto_engine *engine, void *areq)
 		pfce->sw_ring.head = (pfce->sw_ring.head + 1) %
 				     PFCE_SW_FIFO_DEPTH;
 		pfce->sw_ring.count++;
+		pfce->sw_ring.occupancy++;
 	}
 
 	ret = pfce_map_request(pfce, sr, req);
@@ -861,6 +906,7 @@ err_drop_slot:
 		pfce->sw_ring.head = (pfce->sw_ring.head + PFCE_SW_FIFO_DEPTH - 1) %
 				     PFCE_SW_FIFO_DEPTH;
 		pfce->sw_ring.count--;
+		pfce->sw_ring.occupancy--;
 		sr->req = NULL;
 		sr->state = SR_FREE;
 	}
@@ -1331,13 +1377,16 @@ static void pfce_remove(struct platform_device *pdev)
 	pfce_mu_cleanup(&pfce->transport.mu);
 }
 
-/* True once nothing is queued, staged or in flight. */
+/*
+ * True once nothing is queued, staged or in flight. The occupancy covers all
+ * three, and stays raised until the reaper has released each slot, so it also
+ * rules out a request whose mappings are still being torn down.
+ */
 static bool pfce_idle(struct pfce_dev *pfce)
 {
 	guard(spinlock_irqsave)(&pfce->lock);
 
-	return !pfce->sw_ring.count && !pfce->batch.slot &&
-	       !pfce->inflight.count;
+	return !pfce->sw_ring.occupancy && !pfce->batch.slot;
 }
 
 /*
