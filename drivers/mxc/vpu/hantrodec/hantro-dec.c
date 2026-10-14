@@ -1501,6 +1501,8 @@ static struct platform_driver hantro_dec_driver = {
 		.name = "mxc_hantro_decoder",
 		.of_match_table = hantro_dec_of_match,
 		.pm = &hantro_dec_pm_ops,
+		/* Disable sysfs unbind that can free the shared iface while its chardev is open */
+		.suppress_bind_attrs = true,
 	},
 	.probe = hantro_dec_probe,
 	.remove = hantro_dec_remove,
