@@ -113,6 +113,9 @@ static void coda_vpu_dbg_usage(struct seq_file *s, struct vpu_instance *inst)
 	seq_printf(s, "  vpu: %u.%u %%   vpu engine: %u.%u %%\n",
 		   util.eng_permille / 10, util.eng_permille % 10,
 		   util.eng_permille / 10, util.eng_permille % 10);
+	seq_printf(s, "  max frame time %llu us, max engine time %llu us\n",
+		   div64_u64(util.max_eng_busy_ns, NSEC_PER_USEC),
+		   div64_u64(util.max_eng_busy_ns, NSEC_PER_USEC));
 	/*
 	 * overlaps is 0: v4l2-m2m serializes coda980, so frames never overlap.
 	 */
@@ -149,6 +152,7 @@ static int coda_vpu_dbg_show(struct seq_file *s, void *data)
 	struct vpu_enc_controls *ctrls = &inst->enc_ctrls;
 	struct coda_performance_info *perf = &inst->performance;
 	struct vb2_queue *vq;
+	u64 inst_max_eng = 0;
 	s64 tmp;
 	s64 fps;
 
@@ -226,6 +230,10 @@ static int coda_vpu_dbg_show(struct seq_file *s, void *data)
 		   perf->min_process_time % NSEC_PER_MSEC,
 		   perf->max_process_time / NSEC_PER_MSEC,
 		   perf->max_process_time % NSEC_PER_MSEC);
+
+	coda_vpu_util_inst_max(inst->vpu_dev, inst->id, &inst_max_eng);
+	seq_printf(s, "recent max frame time %llu us\n",
+		   div64_u64(inst_max_eng, NSEC_PER_USEC));
 
 	if (inst->processed_buf_num) {
 		u32 qp_avg = div64_ul(inst->qp_sum, inst->processed_buf_num);

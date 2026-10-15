@@ -545,6 +545,7 @@ struct coda_util_frame {
 struct coda_util_snapshot {
 	u32 window_ms;
 	u64 win_eng_busy_ns;
+	u64 max_eng_busy_ns;
 	u64 span_ns;
 	u32 win_frames; /* completed commands inside the window */
 	u32 eng_permille; /* "vpu engine" utilization, tenths of a percent */
@@ -606,6 +607,7 @@ void coda_vpu_util_init(struct vpu_device *dev);
 void coda_vpu_util_account(struct vpu_device *dev, const struct coda_enc_output_info *info,
 			   u32 inst_id);
 void coda_vpu_util_get(struct vpu_device *dev, struct coda_util_snapshot *out);
+void coda_vpu_util_inst_max(struct vpu_device *dev, u32 inst_id, u64 *max_eng_ns);
 unsigned int coda_vpu_util_window_ms(void);
 
 #endif

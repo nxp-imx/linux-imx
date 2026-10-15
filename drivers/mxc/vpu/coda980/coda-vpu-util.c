@@ -79,6 +79,35 @@ drop:
 		util->dropped++;
 }
 
+void coda_vpu_util_inst_max(struct vpu_device *dev, u32 inst_id, u64 *max_eng_ns)
+{
+	struct coda_core_util *util = &dev->util;
+	u64 now_ns = ktime_to_ns(ktime_get_raw());
+	u64 window_ns = (u64)coda_vpu_util_window_ms() * NSEC_PER_MSEC;
+	u64 me = 0;
+	u64 avail, start, i;
+
+	guard(spinlock)(&util->lock);
+
+	avail = min_t(u64, util->total_cmds, CODA_UTIL_EVENTS);
+	start = util->head - avail;
+
+	for (i = 0; i < avail; i++) {
+		u32 idx = (start + i) & (CODA_UTIL_EVENTS - 1);
+		struct coda_util_event *ev = &util->events[idx];
+
+		if (now_ns - ev->ts > window_ns)
+			continue;
+		if (ev->inst_id != inst_id)
+			continue;
+		if (ev->eng_busy_ns > me)
+			me = ev->eng_busy_ns;
+	}
+
+	if (max_eng_ns)
+		*max_eng_ns = me;
+}
+
 /*
  * Derive the window utilization and recent per-frame detail from the ring.
  * `now` only evicts entries older than the window; the denominator is the span
@@ -92,6 +121,7 @@ void coda_vpu_util_get(struct vpu_device *dev, struct coda_util_snapshot *out)
 	u64 window_ns = (u64)coda_vpu_util_window_ms() * NSEC_PER_MSEC;
 	u64 first_ts = 0, last_ts = 0, busy_eng = 0;
 	u64 nr_valid = 0, oldest_eng = 0;
+	u64 max_eng = 0;
 	u64 avail, start, i;
 
 	memset(out, 0, sizeof(*out));
@@ -119,6 +149,8 @@ void coda_vpu_util_get(struct vpu_device *dev, struct coda_util_snapshot *out)
 		}
 		last_ts = ev->ts;
 		busy_eng += ev->eng_busy_ns;
+		if (ev->eng_busy_ns > max_eng)
+			max_eng = ev->eng_busy_ns;
 		nr_valid++;
 	}
 
@@ -126,6 +158,7 @@ void coda_vpu_util_get(struct vpu_device *dev, struct coda_util_snapshot *out)
 	if (nr_valid >= 2) {
 		out->win_frames = nr_valid;
 		out->win_eng_busy_ns = busy_eng - oldest_eng;
+		out->max_eng_busy_ns = max_eng;
 		out->span_ns = last_ts - first_ts;
 	}
 
