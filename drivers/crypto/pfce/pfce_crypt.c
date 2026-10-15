@@ -149,6 +149,7 @@ enum pfce_sr_state {
  * @req: request being served
  * @state: where the request is in the pipeline
  * @encrypt: direction of the request
+ * @chain_mode: chaining mode of the request
  * @key_slot: engine key slot to use
  * @req_id: identifier firmware gave this request when it was pushed
  * @src_dma: DMA address of the input buffer
@@ -172,6 +173,7 @@ struct pfce_sw_req {
 	struct skcipher_request *req;
 	enum pfce_sr_state state;
 	bool encrypt;
+	enum pfce_aes_chain_mode chain_mode;
 	u8 key_slot;
 
 	u32 req_id;
@@ -816,7 +818,7 @@ static bool pfce_stage_one(struct pfce_dev *pfce)
 		pfce->since_irq++;
 	}
 
-	pfce_msg_aes_pack(&pfce->transport.mu, PFCE_AES_CHAIN_CBC, sr->encrypt,
+	pfce_msg_aes_pack(&pfce->transport.mu, sr->chain_mode, sr->encrypt,
 			  sr->key_slot, sr->req->iv, sr->src_dma, sr->dst_dma,
 			  sr->req->cryptlen, pfce->batch.slot, flag, sr->status_buf,
 			  sr->status_buf_dma);
@@ -1095,6 +1097,7 @@ static int pfce_skcipher_do_one_req(struct crypto_engine *engine, void *areq)
 
 		sr->req = req;
 		sr->encrypt = rctx->encrypt;
+		sr->chain_mode = ctx->chain_mode;
 		sr->key_slot = ctx->key_slot;
 
 		pfce->sw_ring.head = (pfce->sw_ring.head + 1) %
@@ -1325,8 +1328,23 @@ static void pfce_cra_exit(struct crypto_skcipher *tfm)
  * another is spelled out here; everything the entries share is filled in by
  * pfce_skcipher_alg_init() at probe, so an entry cannot drift from the rest
  * by forgetting a field.
+ *
+ * ECB declares no ivsize, which is what stops the crypto API from handing
+ * those transforms an IV and what keeps the generic tests from expecting one
+ * back.
  */
 static struct pfce_skcipher_alg pfce_driver_algs[] = {
+	{
+		.skcipher.base = {
+			.base = {
+				.cra_name = "ecb(aes)",
+				.cra_driver_name = "ecb-aes-pfce",
+			},
+			.min_keysize = AES_MIN_KEY_SIZE,
+			.max_keysize = AES_MAX_KEY_SIZE,
+		},
+		.chain_mode = PFCE_AES_CHAIN_ECB,
+	},
 	{
 		.skcipher.base = {
 			.base = {

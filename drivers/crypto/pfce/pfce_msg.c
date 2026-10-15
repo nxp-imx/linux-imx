@@ -24,7 +24,7 @@
  * @chain_mode: chaining mode of the request
  * @encrypt: true to encrypt, false to decrypt
  * @keyslot: key slot to use
- * @iv: 16-byte initialisation vector
+ * @iv: initialisation vector, only read for a mode that carries one
  * @src: DMA address of the input buffer
  * @dst: DMA address of the output buffer
  * @len: payload length in bytes
@@ -32,6 +32,11 @@
  * @flag: descriptor flag bits, see PFCE_FLAG_*
  * @status_buf: per-request status buffer
  * @status_buf_dma: DMA address of @status_buf
+ *
+ * The modes share the first seven words, so only the command id, the size
+ * declared in the header and the trailing IV depend on @chain_mode. Whether
+ * the IV is read is decided by @chain_mode alone, so a mode without one may
+ * pass @iv as NULL.
  *
  * Only writes the descriptor; the caller submits it with pfce_msg_push(). The
  * status buffer is preset to success because firmware writes it only when the
@@ -49,6 +54,9 @@ void pfce_msg_aes_pack(struct pfce_mu_ctx *ctx, enum pfce_aes_chain_mode chain_m
 	if (has_iv) {
 		cmd = encrypt ? PFCE_CBC_ENC : PFCE_CBC_DEC;
 		size = PFCE_CBC_SZ;
+	} else {
+		cmd = encrypt ? PFCE_ECB_ENC : PFCE_ECB_DEC;
+		size = PFCE_ECB_SZ;
 	}
 
 	memset(status_buf, 0, sizeof(*status_buf));

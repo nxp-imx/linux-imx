@@ -26,7 +26,15 @@
  */
 #define PFCE_PACK_MSG_STATUS_SUCCESS	0xD6
 
-/* AES-CBC request descriptors, built in the MU message buffer. */
+/*
+ * AES request descriptors, built in the MU message buffer. The size is the
+ * descriptor length in bytes, header included: an ECB descriptor is a strict
+ * prefix of a CBC one, sharing the first seven words, and only CBC continues
+ * into the four IV words after them.
+ */
+#define PFCE_ECB_ENC		0x60
+#define PFCE_ECB_DEC		0x61
+#define PFCE_ECB_SZ		0x1C
 #define PFCE_CBC_ENC		0x64
 #define PFCE_CBC_DEC		0x65
 #define PFCE_CBC_SZ		0x2C
@@ -38,7 +46,8 @@
  * about a request depends on it.
  */
 enum pfce_aes_chain_mode {
-	PFCE_AES_CHAIN_CBC = 1,
+	PFCE_AES_CHAIN_ECB,
+	PFCE_AES_CHAIN_CBC,
 };
 
 /*
