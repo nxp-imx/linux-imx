@@ -516,6 +516,8 @@ struct wave5_util_snapshot {
 	u32 window_ms;
 	u64 win_work_busy_ns;
 	u64 win_eng_busy_ns;
+	u64 max_work_busy_ns;
+	u64 max_eng_busy_ns;
 	u64 span_ns;
 	u32 win_frames;
 	u32 work_permille;
@@ -703,6 +705,8 @@ void wave5_vpu_util_account(struct vpu_device *dev, const struct dec_output_info
 			    u32 cycle_per_tick, u32 inst_id);
 void wave5_vpu_util_reset_cursor(struct vpu_device *dev);
 void wave5_vpu_util_get(struct vpu_device *dev, struct wave5_util_snapshot *out);
+void wave5_vpu_util_inst_max(struct vpu_device *dev, u32 inst_id,
+			     u64 *max_work_ns, u64 *max_eng_ns);
 unsigned int wave5_vpu_util_window_ms(void);
 
 #endif

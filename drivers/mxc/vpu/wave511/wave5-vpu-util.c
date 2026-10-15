@@ -164,6 +164,40 @@ void wave5_vpu_util_reset_cursor(struct vpu_device *dev)
 	util->eng_cur.prev_end = 0;
 }
 
+void wave5_vpu_util_inst_max(struct vpu_device *dev, u32 inst_id,
+			     u64 *max_work_ns, u64 *max_eng_ns)
+{
+	struct wave5_core_util *util = &dev->util;
+	u64 now_ns = ktime_to_ns(ktime_get_raw());
+	u64 window_ns = (u64)wave5_vpu_util_window_ms() * NSEC_PER_MSEC;
+	u64 mw = 0, me = 0;
+	u64 avail, start, i;
+
+	guard(spinlock)(&util->lock);
+
+	avail = min_t(u64, util->total_cmds, WAVE5_UTIL_EVENTS);
+	start = util->head - avail;
+
+	for (i = 0; i < avail; i++) {
+		u32 idx = (start + i) & (WAVE5_UTIL_EVENTS - 1);
+		struct wave5_util_event *ev = &util->events[idx];
+
+		if (now_ns - ev->ts > window_ns)
+			continue;
+		if (ev->inst_id != inst_id)
+			continue;
+		if (ev->work_busy_ns > mw)
+			mw = ev->work_busy_ns;
+		if (ev->eng_busy_ns > me)
+			me = ev->eng_busy_ns;
+	}
+
+	if (max_work_ns)
+		*max_work_ns = mw;
+	if (max_eng_ns)
+		*max_eng_ns = me;
+}
+
 void wave5_vpu_util_get(struct vpu_device *dev, struct wave5_util_snapshot *out)
 {
 	struct wave5_core_util *util = &dev->util;
@@ -171,6 +205,7 @@ void wave5_vpu_util_get(struct vpu_device *dev, struct wave5_util_snapshot *out)
 	u64 window_ns = (u64)wave5_vpu_util_window_ms() * NSEC_PER_MSEC;
 	u64 first_ts = 0, last_ts = 0, busy_work = 0, busy_eng = 0;
 	u64 nr_valid = 0, oldest_work = 0, oldest_eng = 0;
+	u64 max_work = 0, max_eng = 0;
 	u64 avail, start, i;
 
 	memset(out, 0, sizeof(*out));
@@ -201,6 +236,10 @@ void wave5_vpu_util_get(struct vpu_device *dev, struct wave5_util_snapshot *out)
 		last_ts = ev->ts;
 		busy_work += ev->work_busy_ns;
 		busy_eng += ev->eng_busy_ns;
+		if (ev->work_busy_ns > max_work)
+			max_work = ev->work_busy_ns;
+		if (ev->eng_busy_ns > max_eng)
+			max_eng = ev->eng_busy_ns;
 		nr_valid++;
 	}
 
@@ -208,6 +247,8 @@ void wave5_vpu_util_get(struct vpu_device *dev, struct wave5_util_snapshot *out)
 		out->win_frames = nr_valid;
 		out->win_work_busy_ns = busy_work - oldest_work;
 		out->win_eng_busy_ns = busy_eng - oldest_eng;
+		out->max_work_busy_ns = max_work;
+		out->max_eng_busy_ns = max_eng;
 		out->span_ns = last_ts - first_ts;
 	}
 
