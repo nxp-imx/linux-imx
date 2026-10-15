@@ -36,6 +36,9 @@ static void wave5_vpu_dbg_usage(struct seq_file *s, struct vpu_instance *inst)
 	seq_printf(s, "  vpu: %u.%u %%   vpu engine: %u.%u %%\n",
 		   util.work_permille / 10, util.work_permille % 10,
 		   util.eng_permille / 10, util.eng_permille % 10);
+	seq_printf(s, "  max frame time %llu us, max engine time %llu us\n",
+		   div64_u64(util.max_work_busy_ns, NSEC_PER_USEC),
+		   div64_u64(util.max_eng_busy_ns, NSEC_PER_USEC));
 	seq_printf(s, "  window frames %u, span %llu ms, cmds %llu, dropped %llu, overlaps %llu\n",
 		   util.win_frames, div64_u64(util.span_ns, NSEC_PER_MSEC),
 		   util.total_cmds, util.dropped, util.overlaps);
@@ -69,6 +72,7 @@ static int wave5_vpu_dbg_instance(struct seq_file *s, void *data)
 	struct vpu_performance_info *perf = &inst->performance;
 	struct dec_info *p_dec_info = &inst->codec_info->dec_info;
 	struct vb2_queue *vq;
+	u64 inst_max_work = 0;
 	char str[128];
 	int num;
 	s64 tmp;
@@ -220,6 +224,14 @@ static int wave5_vpu_dbg_instance(struct seq_file *s, void *data)
 			perf->min_process_time % NSEC_PER_MSEC,
 			perf->max_process_time / NSEC_PER_MSEC,
 			perf->max_process_time % NSEC_PER_MSEC);
+	if (seq_write(s, str, num))
+		return 0;
+
+	wave5_vpu_util_inst_max(inst->dev, inst->id,
+				&inst_max_work, NULL);
+	num = scnprintf(str, sizeof(str),
+			"recent max frame time %llu us\n",
+			div64_u64(inst_max_work, NSEC_PER_USEC));
 	if (seq_write(s, str, num))
 		return 0;
 
