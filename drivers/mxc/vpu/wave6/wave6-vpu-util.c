@@ -124,6 +124,40 @@ void wave6_vpu_util_reset_cursor(struct vpu_device *dev)
 	util->prev_proc_end = 0;
 }
 
+void wave6_vpu_util_inst_max(struct vpu_device *dev, u32 inst_id,
+			     u64 *max_frame_ns, u64 *max_proc_ns)
+{
+	struct wave6_core_util *util = &dev->util;
+	u64 now_ns = ktime_to_ns(ktime_get_raw());
+	u64 window_ns = (u64)wave6_vpu_util_window_ms() * NSEC_PER_MSEC;
+	u64 mf = 0, mp = 0;
+	u64 avail, start, i;
+
+	guard(spinlock)(&util->lock);
+
+	avail = min_t(u64, util->total_cmds, WAVE6_UTIL_EVENTS);
+	start = util->head - avail;
+
+	for (i = 0; i < avail; i++) {
+		u32 idx = (start + i) & (WAVE6_UTIL_EVENTS - 1);
+		struct wave6_util_event *ev = &util->events[idx];
+
+		if (now_ns - ev->ts > window_ns)
+			continue;
+		if (ev->inst_id != inst_id)
+			continue;
+		if (ev->frame_busy_ns > mf)
+			mf = ev->frame_busy_ns;
+		if (ev->proc_busy_ns > mp)
+			mp = ev->proc_busy_ns;
+	}
+
+	if (max_frame_ns)
+		*max_frame_ns = mf;
+	if (max_proc_ns)
+		*max_proc_ns = mp;
+}
+
 void wave6_vpu_util_get(struct vpu_device *dev, struct wave6_util_snapshot *out)
 {
 	struct wave6_core_util *util = &dev->util;
@@ -131,6 +165,7 @@ void wave6_vpu_util_get(struct vpu_device *dev, struct wave6_util_snapshot *out)
 	u64 window_ns = (u64)wave6_vpu_util_window_ms() * NSEC_PER_MSEC;
 	u64 first_ts = 0, last_ts = 0, busy_frame = 0, busy_proc = 0;
 	u64 nr_valid = 0, oldest_frame = 0, oldest_proc = 0;
+	u64 max_frame = 0, max_proc = 0;
 	u64 avail, start, i;
 
 	memset(out, 0, sizeof(*out));
@@ -161,6 +196,10 @@ void wave6_vpu_util_get(struct vpu_device *dev, struct wave6_util_snapshot *out)
 		last_ts = ev->ts;
 		busy_frame += ev->frame_busy_ns;
 		busy_proc += ev->proc_busy_ns;
+		if (ev->frame_busy_ns > max_frame)
+			max_frame = ev->frame_busy_ns;
+		if (ev->proc_busy_ns > max_proc)
+			max_proc = ev->proc_busy_ns;
 		nr_valid++;
 	}
 
@@ -168,6 +207,8 @@ void wave6_vpu_util_get(struct vpu_device *dev, struct wave6_util_snapshot *out)
 		out->win_frames = nr_valid;
 		out->win_frame_busy_ns = busy_frame - oldest_frame;
 		out->win_proc_busy_ns = busy_proc - oldest_proc;
+		out->max_frame_busy_ns = max_frame;
+		out->max_proc_busy_ns = max_proc;
 		out->span_ns = last_ts - first_ts;
 	}
 
