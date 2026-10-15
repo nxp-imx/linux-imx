@@ -410,6 +410,8 @@ struct wave6_util_snapshot {
 	u32 window_ms;
 	u64 win_frame_busy_ns;
 	u64 win_proc_busy_ns;
+	u64 max_frame_busy_ns;
+	u64 max_proc_busy_ns;
 	u64 span_ns;
 	u32 win_frames;
 	u32 frame_permille;
@@ -428,6 +430,8 @@ void wave6_vpu_util_account(struct vpu_device *dev,
 			    u32 cycle_per_tick,
 			    u32 inst_id, u32 frame_size, u32 average_qp);
 void wave6_vpu_util_get(struct vpu_device *dev, struct wave6_util_snapshot *out);
+void wave6_vpu_util_inst_max(struct vpu_device *dev, u32 inst_id,
+			     u64 *max_frame_ns, u64 *max_proc_ns);
 unsigned int wave6_vpu_util_window_ms(void);
 void wave6_vpu_util_reset_cursor(struct vpu_device *dev);
 
