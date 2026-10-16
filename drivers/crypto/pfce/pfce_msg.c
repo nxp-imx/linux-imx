@@ -93,6 +93,84 @@ void pfce_msg_aes_pack(struct pfce_mu_ctx *ctx, enum pfce_aes_chain_mode chain_m
 }
 
 /**
+ * pfce_msg_gcm_pack - build one AES-GCM descriptor in the MU buffer
+ * @ctx: transport context
+ * @encrypt: true to encrypt and authenticate, false to verify and decrypt
+ * @keyslot: key slot to use
+ * @iv: initialisation vector
+ * @ivlen: length of @iv in bytes
+ * @src: DMA address of the input buffer
+ * @dst: DMA address of the output buffer
+ * @len: payload length in bytes
+ * @tag: DMA address of the authentication tag
+ * @taglen: length of the tag in bytes
+ * @aad: DMA address of the additional authenticated data, may be zero
+ * @aadlen: length of the data at @aad in bytes, may be zero
+ * @slot: packing slot to write the descriptor into
+ * @flag: descriptor flag bits, see PFCE_FLAG_*
+ * @status_buf: per-request status buffer
+ * @status_buf_dma: DMA address of @status_buf
+ *
+ * GCM extends the descriptor the chaining modes share. The first seven words
+ * are laid out as they are for CBC, except that the digest word carries the
+ * address of the authentication tag: on encrypt firmware writes the tag there,
+ * on decrypt it reads the expected tag from there. The four IV words follow,
+ * and two more words after them give the additional authenticated data.
+ *
+ * The flag word carries the tag and IV lengths as well as the key slot, since
+ * GCM accepts an IV that is not one block and a tag that may be truncated.
+ *
+ * Only writes the descriptor; the caller submits it with pfce_msg_push(). The
+ * status buffer is preset to success because firmware writes it only when the
+ * request fails, which for GCM includes a tag that does not verify.
+ */
+void pfce_msg_gcm_pack(struct pfce_mu_ctx *ctx, bool encrypt, u8 keyslot,
+		       const u8 *iv, u32 ivlen, dma_addr_t src, dma_addr_t dst,
+		       u32 len, dma_addr_t tag, u32 taglen, dma_addr_t aad,
+		       u32 aadlen, u32 slot, u8 flag,
+		       struct pfce_status_buf *status_buf,
+		       dma_addr_t status_buf_dma)
+{
+	void __iomem *desc = ctx->msg_buf + slot * PFCE_SLOT_SIZE;
+	u8 cmd = encrypt ? PFCE_GCM_ENC : PFCE_GCM_DEC;
+
+	memset(status_buf, 0, sizeof(*status_buf));
+	status_buf->status_code = PFCE_PACK_MSG_STATUS_SUCCESS;
+
+	iowrite32(PFCE_VERSION | (PFCE_GCM_SZ >> 2) << 8 | cmd << 16 |
+		  PFCE_TAG << 24, desc);
+	iowrite32(status_buf_dma, desc + 0x04);
+	iowrite32(ivlen << PFCE_IV_LEN_SHIFT |
+		  (u32)keyslot << PFCE_KEY_SLOT_SHIFT |
+		  taglen << PFCE_TAG_LEN_SHIFT | flag, desc + 0x08);
+	iowrite32(tag, desc + 0x0c);
+	iowrite32(len, desc + 0x10);
+	iowrite32(src, desc + 0x14);
+	iowrite32(dst, desc + 0x18);
+
+	/*
+	 * The IV field is four words wide whatever the IV length, and a GCM IV
+	 * is typically twelve bytes, so clear it before copying: firmware is
+	 * told the length, but the words it does not use still sit in a slot
+	 * an earlier request wrote.
+	 */
+	iowrite32(0, desc + 0x1c);
+	iowrite32(0, desc + 0x20);
+	iowrite32(0, desc + 0x24);
+	iowrite32(0, desc + 0x28);
+	memcpy_toio(desc + 0x1c, iv, ivlen);
+
+	/*
+	 * Zeroed rather than left out when there is no associated data: the
+	 * size in the header covers these words either way, so firmware reads
+	 * them and would otherwise see whatever the previous request left in
+	 * this slot.
+	 */
+	iowrite32(aadlen, desc + 0x2c);
+	iowrite32(aad, desc + 0x30);
+}
+
+/**
  * pfce_msg_set_irq - ask an already-staged descriptor for a doorbell
  * @ctx: transport context
  * @slot: packing slot holding the descriptor
