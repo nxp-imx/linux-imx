@@ -711,6 +711,35 @@ static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr,
 	return 0;
 }
 
+/*
+ * Advance the counter block a finished CTR request leaves behind, so the next
+ * request on the same transform carries on where this one stopped.
+ *
+ * Firmware takes the initial counter block and never reports the one it ended
+ * on, so it is recomputed here: the engine steps the counter once per block,
+ * and the payload is a whole number of blocks because anything else is sent to
+ * the fallback. The whole 128-bit block is treated as one big-endian integer,
+ * which is what the crypto API expects of ctr(aes) and what the generic
+ * implementation does.
+ *
+ * Only for a request that succeeded. A failed one has no defined end state,
+ * and leaving the counter alone keeps a caller that ignores the error from
+ * encrypting the next payload under a counter the engine may already have
+ * used.
+ */
+static void pfce_ctr_advance_iv(struct skcipher_request *req)
+{
+	u64 carry = req->cryptlen / AES_BLOCK_SIZE;
+	u8 *ctr = req->iv;
+	int i;
+
+	for (i = AES_BLOCK_SIZE - 1; i >= 0 && carry; i--) {
+		carry += ctr[i];
+		ctr[i] = carry;
+		carry >>= 8;
+	}
+}
+
 /* Release the mappings a slot holds and return it to the ring. */
 static void pfce_release_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 {
@@ -964,6 +993,15 @@ static void pfce_reap(struct pfce_dev *pfce)
 
 		pfce->stats.reaped++;
 
+		/*
+		 * The counter block is part of the caller's state for a stream
+		 * mode, so it has to be moved on before the request is handed
+		 * back. Done only on success, and only once the status has been
+		 * read, so a failed request leaves it untouched.
+		 */
+		if (!err && sr->chain_mode == PFCE_AES_CHAIN_CTR)
+			pfce_ctr_advance_iv(sr->req);
+
 		req = sr->req;
 		pfce_release_slot(pfce, sr);
 		pfce_finalize(pfce->engine, req, err);
@@ -1154,11 +1192,23 @@ static int pfce_skcipher_crypt(struct skcipher_request *req, bool encrypt)
 	 * a length that is not a whole number of blocks, or a payload beyond
 	 * what one descriptor can describe. The reason is recorded so the
 	 * report can say which of them is costing the offload.
+	 *
+	 * The block-alignment gate applies to a stream mode too, even though
+	 * its caller is free to submit any length: the engine only ever
+	 * processes whole blocks, and a CTR request with a short final block
+	 * would have to be split into an offloaded head and a software tail
+	 * that share a counter. Sending the whole request to the fallback
+	 * keeps the counter in one place, at the cost of offloading nothing
+	 * when the length is not a multiple of the block size.
+	 *
+	 * An empty request is handed to the fallback as well. There is nothing
+	 * for the engine to do, and a descriptor declaring a zero-length
+	 * payload is not something firmware is specified to accept.
 	 */
 	rctx->use_fallback = true;
 	if (!ctx->key_valid)
 		rctx->fb_reason = PFCE_FB_NO_KEY;
-	else if (!IS_ALIGNED(req->cryptlen, AES_BLOCK_SIZE))
+	else if (!req->cryptlen || !IS_ALIGNED(req->cryptlen, AES_BLOCK_SIZE))
 		rctx->fb_reason = PFCE_FB_UNALIGNED;
 	else if (req->cryptlen > PFCE_MAX_BUFFER_SIZE)
 		rctx->fb_reason = PFCE_FB_TOO_BIG;
@@ -1332,6 +1382,11 @@ static void pfce_cra_exit(struct crypto_skcipher *tfm)
  * ECB declares no ivsize, which is what stops the crypto API from handing
  * those transforms an IV and what keeps the generic tests from expecting one
  * back.
+ *
+ * CTR declares a block size of one, because it is a stream mode: a caller may
+ * submit any length, and only the engine insists on whole blocks. An entry
+ * that leaves cra_blocksize at zero gets the AES block size instead, so the
+ * block modes do not have to repeat it.
  */
 static struct pfce_skcipher_alg pfce_driver_algs[] = {
 	{
@@ -1357,6 +1412,20 @@ static struct pfce_skcipher_alg pfce_driver_algs[] = {
 		},
 		.chain_mode = PFCE_AES_CHAIN_CBC,
 	},
+	{
+		.skcipher.base = {
+			.base = {
+				.cra_name = "ctr(aes)",
+				.cra_driver_name = "ctr-aes-pfce",
+				.cra_blocksize = 1,
+			},
+			.min_keysize = AES_MIN_KEY_SIZE,
+			.max_keysize = AES_MAX_KEY_SIZE,
+			.ivsize = AES_BLOCK_SIZE,
+			.chunksize = AES_BLOCK_SIZE,
+		},
+		.chain_mode = PFCE_AES_CHAIN_CTR,
+	},
 };
 
 /*
@@ -1370,7 +1439,14 @@ static void pfce_skcipher_alg_init(struct pfce_skcipher_alg *t_alg)
 
 	alg->base.cra_module = THIS_MODULE;
 	alg->base.cra_priority = PFCE_CRYPT_PRIORITY;
-	alg->base.cra_blocksize = AES_BLOCK_SIZE;
+
+	/*
+	 * Only defaulted, not forced: a stream mode declares its own block
+	 * size of one in the table and must keep it.
+	 */
+	if (!alg->base.cra_blocksize)
+		alg->base.cra_blocksize = AES_BLOCK_SIZE;
+
 	alg->base.cra_ctxsize = sizeof(struct pfce_cipher_ctx);
 	alg->base.cra_flags |= CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK;
 
