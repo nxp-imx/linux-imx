@@ -31,6 +31,10 @@
  * descriptor length in bytes, header included: an ECB descriptor is a strict
  * prefix of a CBC one, sharing the first seven words, and only CBC continues
  * into the four IV words after them.
+ *
+ * A CTR descriptor has the same shape as a CBC one, with the four words after
+ * the seven shared ones holding the initial counter block instead of the IV,
+ * most significant word first.
  */
 #define PFCE_ECB_ENC		0x60
 #define PFCE_ECB_DEC		0x61
@@ -38,6 +42,9 @@
 #define PFCE_CBC_ENC		0x64
 #define PFCE_CBC_DEC		0x65
 #define PFCE_CBC_SZ		0x2C
+#define PFCE_CTR_ENC		0x6C
+#define PFCE_CTR_DEC		0x6D
+#define PFCE_CTR_SZ		0x2C
 #define PFCE_IV_SZ		0x10
 
 /*
@@ -48,6 +55,7 @@
 enum pfce_aes_chain_mode {
 	PFCE_AES_CHAIN_ECB,
 	PFCE_AES_CHAIN_CBC,
+	PFCE_AES_CHAIN_CTR,
 };
 
 /*

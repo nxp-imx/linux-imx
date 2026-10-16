@@ -24,7 +24,8 @@
  * @chain_mode: chaining mode of the request
  * @encrypt: true to encrypt, false to decrypt
  * @keyslot: key slot to use
- * @iv: initialisation vector, only read for a mode that carries one
+ * @iv: initialisation vector, only read for a mode that carries one. For CTR
+ *	this is the initial counter block
  * @src: DMA address of the input buffer
  * @dst: DMA address of the output buffer
  * @len: payload length in bytes
@@ -38,6 +39,11 @@
  * the IV is read is decided by @chain_mode alone, so a mode without one may
  * pass @iv as NULL.
  *
+ * CBC and CTR declare the same descriptor size and differ only in what those
+ * four trailing words mean: the IV for CBC, the initial counter block for CTR.
+ * Both are laid down as a big-endian byte stream, so the first word holds the
+ * most significant 32 bits, which is what the engine expects of CTR0.
+ *
  * Only writes the descriptor; the caller submits it with pfce_msg_push(). The
  * status buffer is preset to success because firmware writes it only when the
  * request fails.
@@ -48,15 +54,22 @@ void pfce_msg_aes_pack(struct pfce_mu_ctx *ctx, enum pfce_aes_chain_mode chain_m
 		       struct pfce_status_buf *status_buf, dma_addr_t status_buf_dma)
 {
 	void __iomem *desc = ctx->msg_buf + slot * PFCE_SLOT_SIZE;
-	bool has_iv = chain_mode == PFCE_AES_CHAIN_CBC;
+	bool has_iv = chain_mode != PFCE_AES_CHAIN_ECB;
 	u8 size, cmd;
 
-	if (has_iv) {
+	switch (chain_mode) {
+	case PFCE_AES_CHAIN_CTR:
+		cmd = encrypt ? PFCE_CTR_ENC : PFCE_CTR_DEC;
+		size = PFCE_CTR_SZ;
+		break;
+	case PFCE_AES_CHAIN_CBC:
 		cmd = encrypt ? PFCE_CBC_ENC : PFCE_CBC_DEC;
 		size = PFCE_CBC_SZ;
-	} else {
+		break;
+	default:
 		cmd = encrypt ? PFCE_ECB_ENC : PFCE_ECB_DEC;
 		size = PFCE_ECB_SZ;
+		break;
 	}
 
 	memset(status_buf, 0, sizeof(*status_buf));
