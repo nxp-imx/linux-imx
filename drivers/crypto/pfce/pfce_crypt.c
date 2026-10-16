@@ -13,6 +13,8 @@
 
 #include <crypto/aes.h>
 #include <crypto/engine.h>
+#include <crypto/gcm.h>
+#include <crypto/internal/aead.h>
 #include <crypto/internal/skcipher.h>
 #include <crypto/scatterwalk.h>
 #include <linux/array_size.h>
@@ -55,6 +57,14 @@
  * run on the software fallback instead.
  */
 #define PFCE_MAX_BUFFER_SIZE	(16 * 1024)
+
+/*
+ * Largest associated data staged for one GCM request. Staged through a
+ * per-slot buffer, so this is a straight cost in memory across the ring;
+ * requests above it are run on the software fallback. A page is far above what
+ * the usual users of GCM attach.
+ */
+#define PFCE_MAX_AAD_SIZE	4096
 
 /*
  * Depth of the software request ring. Deep enough to absorb a burst from a
@@ -127,6 +137,7 @@ enum pfce_fb_reason {
 	PFCE_FB_UNALIGNED,	/* not a whole number of AES blocks */
 	PFCE_FB_TOO_BIG,	/* larger than one descriptor can describe */
 	PFCE_FB_STOPPED,	/* engine stopped while the system suspends */
+	PFCE_FB_LAYOUT,		/* buffer layout the descriptor cannot name */
 	PFCE_FB_REASONS
 };
 
@@ -135,6 +146,7 @@ static const char * const pfce_fb_reason_name[PFCE_FB_REASONS] = {
 	[PFCE_FB_UNALIGNED]	= "unaligned",
 	[PFCE_FB_TOO_BIG]	= "too_big",
 	[PFCE_FB_STOPPED]	= "stopped",
+	[PFCE_FB_LAYOUT]	= "layout",
 };
 
 /* State of a software ring slot. */
@@ -152,6 +164,9 @@ enum pfce_sr_state {
  * @chain_mode: chaining mode of the request
  * @key_slot: engine key slot to use
  * @req_id: identifier firmware gave this request when it was pushed
+ * @cryptlen: payload length handed to the engine
+ * @src_sg: scatterlist the payload was taken from
+ * @dst_sg: scatterlist the result belongs in
  * @src_dma: DMA address of the input buffer
  * @dst_dma: DMA address of the output buffer
  * @src_nents: segment count returned when mapping the input
@@ -163,20 +178,42 @@ enum pfce_sr_state {
  * @bounce_dst: contiguous output buffer used when bouncing
  * @bounce_src_dma: DMA address of @bounce_src
  * @bounce_dst_dma: DMA address of @bounce_dst
+ * @aad: staging buffer holding the associated data of a GCM request
+ * @aad_dma: DMA address of @aad
+ * @aadlen: length of the associated data at @aad
+ * @tag: staging buffer holding the authentication tag of a GCM request
+ * @tag_dma: DMA address of @tag
+ * @taglen: length of the tag at @tag
  * @status_buf: status buffer firmware writes on failure
  * @status_buf_dma: DMA address of @status_buf
  *
  * Each slot owns its status buffer, so slots do not have to be recycled in
  * lockstep with the engine.
+ *
+ * @req is untyped because the ring carries both skciphers and AEADs, and the
+ * two request structures have nothing in common beyond the embedded
+ * crypto_async_request. @chain_mode says which one it is: everything other
+ * than GCM is a skcipher request.
+ *
+ * @cryptlen is held here rather than read back from @req, so the consumer and
+ * the reaper do not each have to know which request type they are looking at
+ * to find the length. @src_sg and @dst_sg are held for the same reason: a GCM
+ * request describes its payload as an entry inside a scatterlist that also
+ * carries the associated data and the tag, so the entry cannot be recovered
+ * from the request without knowing its type.
  */
 struct pfce_sw_req {
-	struct skcipher_request *req;
+	void *req;
 	enum pfce_sr_state state;
 	bool encrypt;
 	enum pfce_aes_chain_mode chain_mode;
 	u8 key_slot;
 
 	u32 req_id;
+	u32 cryptlen;
+
+	struct scatterlist *src_sg;
+	struct scatterlist *dst_sg;
 
 	dma_addr_t src_dma;
 	dma_addr_t dst_dma;
@@ -189,6 +226,14 @@ struct pfce_sw_req {
 	void *bounce_dst;
 	dma_addr_t bounce_src_dma;
 	dma_addr_t bounce_dst_dma;
+
+	void *aad;
+	dma_addr_t aad_dma;
+	u32 aadlen;
+
+	void *tag;
+	dma_addr_t tag_dma;
+	u32 taglen;
 
 	struct pfce_status_buf *status_buf;
 	dma_addr_t status_buf_dma;
@@ -388,6 +433,7 @@ struct pfce_dev {
  * struct pfce_cipher_ctx - per-transform state
  * @pfce: device the transform is bound to
  * @fallback: software skcipher used for requests the engine cannot take
+ * @fallback_aead: software AEAD used instead for a GCM transform
  * @chain_mode: chaining mode this transform implements
  * @key_slot: engine key slot holding this transform's key
  * @slot_owned: true once @key_slot has been claimed and this transform linked
@@ -405,10 +451,15 @@ struct pfce_dev {
  * Keeping teardown keyed to ownership rather than to key state is what stops a
  * failed load from stranding the transform on the device list or leaking its
  * slot.
+ *
+ * Exactly one of @fallback and @fallback_aead is set, chosen by @chain_mode:
+ * a GCM transform needs an AEAD to fall back to, because the request it has to
+ * serve carries associated data and a tag that a skcipher cannot express.
  */
 struct pfce_cipher_ctx {
 	struct pfce_dev *pfce;
 	struct crypto_skcipher *fallback;
+	struct crypto_aead *fallback_aead;
 	enum pfce_aes_chain_mode chain_mode;
 	u8 key_slot;
 	bool slot_owned;
@@ -421,11 +472,11 @@ struct pfce_cipher_ctx {
 };
 
 /**
- * struct pfce_cipher_req_ctx - per-request state
- * @fallback_req: request used when running on @fallback
+ * struct pfce_cipher_req_ctx - per-request state of a skcipher
  * @use_fallback: true when this request must not be offloaded
  * @fb_reason: why it must not, valid only when @use_fallback is set
  * @encrypt: direction of the request
+ * @fallback_req: request used when running on the fallback
  *
  * @fallback_req must stay last: the transform reserves extra room behind it for
  * the fallback's own request context.
@@ -438,8 +489,29 @@ struct pfce_cipher_req_ctx {
 };
 
 /**
- * struct pfce_skcipher_alg - one skcipher this driver can offer
- * @skcipher: algorithm handed to the crypto engine
+ * struct pfce_aead_req_ctx - per-request state of an AEAD
+ * @use_fallback: true when this request must not be offloaded
+ * @fb_reason: why it must not, valid only when @use_fallback is set
+ * @encrypt: direction of the request
+ * @fallback_req: request used when running on the fallback
+ *
+ * Separate from the skcipher context because the fallback request at the end
+ * is of a different type and a different size; the two are never both in use
+ * for one request.
+ *
+ * @fallback_req must stay last, for the same reason as in the skcipher case.
+ */
+struct pfce_aead_req_ctx {
+	bool use_fallback;
+	enum pfce_fb_reason fb_reason;
+	bool encrypt;
+	struct aead_request fallback_req;
+};
+
+/**
+ * struct pfce_skcipher_alg - one algorithm this driver can offer
+ * @skcipher: algorithm handed to the crypto engine, for a chaining mode
+ * @aead: algorithm handed to the crypto engine instead, for GCM
  * @chain_mode: chaining mode its descriptors are built in
  * @pfce: device the algorithm runs on
  * @registered: true once the algorithm is live in /proc/crypto
@@ -447,17 +519,30 @@ struct pfce_cipher_req_ctx {
  * A transform reaches both @chain_mode and @pfce through the algorithm it was
  * created from, so neither has to be recovered from the algorithm name.
  *
+ * @skcipher and @aead share storage: an entry is one or the other, never both,
+ * and @chain_mode says which. GCM is the only AEAD, so that is the only entry
+ * whose @aead is the live member.
+ *
  * @registered is what teardown walks, so an algorithm the device could not
  * offer is skipped rather than unregistered. It is per entry rather than a
  * count because the entries are filtered independently: a gap in the middle
  * of the table is normal.
  */
 struct pfce_skcipher_alg {
-	struct skcipher_engine_alg skcipher;
+	union {
+		struct skcipher_engine_alg skcipher;
+		struct aead_engine_alg aead;
+	};
 	enum pfce_aes_chain_mode chain_mode;
 	struct pfce_dev *pfce;
 	bool registered;
 };
+
+/* True when an algorithm entry, or a transform, is the AEAD one. */
+static bool pfce_is_aead(enum pfce_aes_chain_mode chain_mode)
+{
+	return chain_mode == PFCE_AES_CHAIN_GCM;
+}
 
 /*
  * True when request id a is newer than b. Ids advance in fixed steps across the
@@ -484,12 +569,20 @@ static u32 pfce_lat_bucket(u64 ns)
 	return umin(order_base_2(us + 1), PFCE_LAT_BUCKETS - 1);
 }
 
-/* Finalise a request from the crypto engine thread. */
+/*
+ * Finalise a request from the crypto engine thread. The ring carries both
+ * request types, so @chain_mode decides which of the two the crypto engine has
+ * to be told about.
+ */
 static void pfce_finalize(struct crypto_engine *engine,
-			  struct skcipher_request *req, int err)
+			  enum pfce_aes_chain_mode chain_mode, void *req,
+			  int err)
 {
 	local_bh_disable();
-	crypto_finalize_skcipher_request(engine, req, err);
+	if (pfce_is_aead(chain_mode))
+		crypto_finalize_aead_request(engine, req, err);
+	else
+		crypto_finalize_skcipher_request(engine, req, err);
 	local_bh_enable();
 }
 
@@ -529,30 +622,18 @@ static void pfce_free_key_slot(struct pfce_dev *pfce, u32 slot)
 	__clear_bit(slot, pfce->key_slots);
 }
 
-static int pfce_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
-			   unsigned int keylen)
+/*
+ * Install a key in the engine. Called once the transform's own fallback has
+ * been keyed, so this is only about the engine copy and is the same whichever
+ * transform type asked for it.
+ */
+static int pfce_install_key(struct pfce_cipher_ctx *ctx, const u8 *key,
+			    unsigned int keylen)
 {
-	struct pfce_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
 	struct pfce_dev *pfce = ctx->pfce;
 	bool claimed = false;
 	u32 slot;
 	int ret;
-
-	if (keylen != AES_KEYSIZE_128 && keylen != AES_KEYSIZE_192 &&
-	    keylen != AES_KEYSIZE_256)
-		return -EINVAL;
-
-	/*
-	 * Keep the fallback usable whatever happens to the engine key, so a
-	 * request can always be served.
-	 */
-	crypto_skcipher_clear_flags(ctx->fallback, CRYPTO_TFM_REQ_MASK);
-	crypto_skcipher_set_flags(ctx->fallback,
-				  crypto_skcipher_get_flags(tfm) &
-				  CRYPTO_TFM_REQ_MASK);
-	ret = crypto_skcipher_setkey(ctx->fallback, key, keylen);
-	if (ret)
-		return ret;
 
 	/*
 	 * A transform keeps its slot for its whole lifetime, so only claim one
@@ -630,6 +711,70 @@ static int pfce_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
 	return 0;
 }
 
+static int pfce_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
+			   unsigned int keylen)
+{
+	struct pfce_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
+	int ret;
+
+	if (keylen != AES_KEYSIZE_128 && keylen != AES_KEYSIZE_192 &&
+	    keylen != AES_KEYSIZE_256)
+		return -EINVAL;
+
+	/*
+	 * Keep the fallback usable whatever happens to the engine key, so a
+	 * request can always be served.
+	 */
+	crypto_skcipher_clear_flags(ctx->fallback, CRYPTO_TFM_REQ_MASK);
+	crypto_skcipher_set_flags(ctx->fallback,
+				  crypto_skcipher_get_flags(tfm) &
+				  CRYPTO_TFM_REQ_MASK);
+	ret = crypto_skcipher_setkey(ctx->fallback, key, keylen);
+	if (ret)
+		return ret;
+
+	return pfce_install_key(ctx, key, keylen);
+}
+
+static int pfce_gcm_setkey(struct crypto_aead *tfm, const u8 *key,
+			   unsigned int keylen)
+{
+	struct pfce_cipher_ctx *ctx = crypto_aead_ctx(tfm);
+	int ret;
+
+	if (keylen != AES_KEYSIZE_128 && keylen != AES_KEYSIZE_192 &&
+	    keylen != AES_KEYSIZE_256)
+		return -EINVAL;
+
+	/* Keyed first, for the same reason as in the skcipher case. */
+	crypto_aead_clear_flags(ctx->fallback_aead, CRYPTO_TFM_REQ_MASK);
+	crypto_aead_set_flags(ctx->fallback_aead,
+			      crypto_aead_get_flags(tfm) &
+			      CRYPTO_TFM_REQ_MASK);
+	ret = crypto_aead_setkey(ctx->fallback_aead, key, keylen);
+	if (ret)
+		return ret;
+
+	return pfce_install_key(ctx, key, keylen);
+}
+
+/*
+ * GCM allows a truncated tag, and firmware is told the length in the
+ * descriptor, so anything the generic definition permits can be offloaded.
+ * The fallback is told as well, since it may end up serving the request.
+ */
+static int pfce_gcm_setauthsize(struct crypto_aead *tfm, unsigned int authsize)
+{
+	struct pfce_cipher_ctx *ctx = crypto_aead_ctx(tfm);
+	int ret;
+
+	ret = crypto_gcm_check_authsize(authsize);
+	if (ret)
+		return ret;
+
+	return crypto_aead_setauthsize(ctx->fallback_aead, authsize);
+}
+
 /*
  * Describe the payload to the engine. A descriptor names one input and one
  * output buffer, so a scatterlist that does not map to a single segment is
@@ -641,9 +786,19 @@ static bool pfce_addressable(dma_addr_t addr, u32 len)
 	return (u64)addr + len <= PFCE_4G_BOUNDARY;
 }
 
-static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr,
-			    struct skcipher_request *req)
+/*
+ * Describe the payload to the engine. The buffers come from the slot rather
+ * than from the request, so one implementation serves both request types.
+ *
+ * A GCM request is offered to this only once its payload has been checked to
+ * start at the front of a scatterlist of its own, so the mapping below still
+ * describes exactly the bytes the descriptor names.
+ */
+static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 {
+	struct scatterlist *src = sr->src_sg;
+	struct scatterlist *dst = sr->dst_sg;
+	u32 len = sr->cryptlen;
 	int src_nents, dst_nents;
 
 	/*
@@ -653,37 +808,37 @@ static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr,
 	 * and only one is ever unmapped, so map it once, bidirectionally, and
 	 * remember that a single unmap settles it.
 	 */
-	sr->inplace = req->src == req->dst;
+	sr->inplace = src == dst;
 
 	if (sr->inplace) {
-		src_nents = dma_map_sg(pfce->dev, req->src, sg_nents(req->src),
+		src_nents = dma_map_sg(pfce->dev, src, sg_nents(src),
 				       DMA_BIDIRECTIONAL);
 		if (!src_nents)
 			return -ENOMEM;
 
 		dst_nents = src_nents;
 	} else {
-		src_nents = dma_map_sg(pfce->dev, req->src, sg_nents(req->src),
+		src_nents = dma_map_sg(pfce->dev, src, sg_nents(src),
 				       DMA_TO_DEVICE);
 		if (!src_nents)
 			return -ENOMEM;
 
-		dst_nents = dma_map_sg(pfce->dev, req->dst, sg_nents(req->dst),
+		dst_nents = dma_map_sg(pfce->dev, dst, sg_nents(dst),
 				       DMA_FROM_DEVICE);
 		if (!dst_nents) {
-			dma_unmap_sg(pfce->dev, req->src, src_nents,
+			dma_unmap_sg(pfce->dev, src, src_nents,
 				     DMA_TO_DEVICE);
 			return -ENOMEM;
 		}
 	}
 
 	if (src_nents == 1 && dst_nents == 1 &&
-	    pfce_addressable(sg_dma_address(req->src), req->cryptlen) &&
-	    pfce_addressable(sg_dma_address(req->dst), req->cryptlen)) {
+	    pfce_addressable(sg_dma_address(src), len) &&
+	    pfce_addressable(sg_dma_address(dst), len)) {
 		sr->src_nents = src_nents;
 		sr->dst_nents = dst_nents;
-		sr->src_dma = sg_dma_address(req->src);
-		sr->dst_dma = sg_dma_address(req->dst);
+		sr->src_dma = sg_dma_address(src);
+		sr->dst_dma = sg_dma_address(dst);
 
 		return 0;
 	}
@@ -694,15 +849,15 @@ static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr,
 	 * already mapped, contiguous and known to be addressable.
 	 */
 	if (sr->inplace) {
-		dma_unmap_sg(pfce->dev, req->src, src_nents, DMA_BIDIRECTIONAL);
+		dma_unmap_sg(pfce->dev, src, src_nents, DMA_BIDIRECTIONAL);
 	} else {
-		dma_unmap_sg(pfce->dev, req->dst, dst_nents, DMA_FROM_DEVICE);
-		dma_unmap_sg(pfce->dev, req->src, src_nents, DMA_TO_DEVICE);
+		dma_unmap_sg(pfce->dev, dst, dst_nents, DMA_FROM_DEVICE);
+		dma_unmap_sg(pfce->dev, src, src_nents, DMA_TO_DEVICE);
 	}
 
-	scatterwalk_map_and_copy(sr->bounce_src, req->src, 0, req->cryptlen, 0);
+	scatterwalk_map_and_copy(sr->bounce_src, src, 0, len, 0);
 	dma_sync_single_for_device(pfce->dev, sr->bounce_src_dma,
-				   req->cryptlen, DMA_TO_DEVICE);
+				   len, DMA_TO_DEVICE);
 
 	sr->src_dma = sr->bounce_src_dma;
 	sr->dst_dma = sr->bounce_dst_dma;
@@ -727,9 +882,10 @@ static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr,
  * encrypting the next payload under a counter the engine may already have
  * used.
  */
-static void pfce_ctr_advance_iv(struct skcipher_request *req)
+static void pfce_ctr_advance_iv(struct pfce_sw_req *sr)
 {
-	u64 carry = req->cryptlen / AES_BLOCK_SIZE;
+	struct skcipher_request *req = sr->req;
+	u64 carry = sr->cryptlen / AES_BLOCK_SIZE;
 	u8 *ctr = req->iv;
 	int i;
 
@@ -740,14 +896,29 @@ static void pfce_ctr_advance_iv(struct skcipher_request *req)
 	}
 }
 
+/*
+ * Copy the authentication tag firmware produced into the tail of the caller's
+ * destination scatterlist, which is where the AEAD convention puts it.
+ */
+static void pfce_gcm_copy_out_tag(struct pfce_dev *pfce,
+				  struct pfce_sw_req *sr)
+{
+	struct aead_request *req = sr->req;
+
+	dma_sync_single_for_cpu(pfce->dev, sr->tag_dma, sr->taglen,
+				DMA_FROM_DEVICE);
+	scatterwalk_map_and_copy(sr->tag, req->dst,
+				 req->assoclen + sr->cryptlen, sr->taglen, 1);
+}
+
 /* Release the mappings a slot holds and return it to the ring. */
 static void pfce_release_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 {
 	if (sr->bounced) {
 		dma_sync_single_for_cpu(pfce->dev, sr->bounce_dst_dma,
-					sr->req->cryptlen, DMA_FROM_DEVICE);
-		scatterwalk_map_and_copy(sr->bounce_dst, sr->req->dst, 0,
-					 sr->req->cryptlen, 1);
+					sr->cryptlen, DMA_FROM_DEVICE);
+		scatterwalk_map_and_copy(sr->bounce_dst, sr->dst_sg, 0,
+					 sr->cryptlen, 1);
 		sr->bounced = false;
 	} else if (sr->inplace) {
 		/*
@@ -755,12 +926,12 @@ static void pfce_release_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 		 * released once. Unmapping it twice would return the same
 		 * bounce slots to the allocator twice.
 		 */
-		dma_unmap_sg(pfce->dev, sr->req->src, sr->src_nents,
+		dma_unmap_sg(pfce->dev, sr->src_sg, sr->src_nents,
 			     DMA_BIDIRECTIONAL);
 	} else {
-		dma_unmap_sg(pfce->dev, sr->req->dst, sr->dst_nents,
+		dma_unmap_sg(pfce->dev, sr->dst_sg, sr->dst_nents,
 			     DMA_FROM_DEVICE);
-		dma_unmap_sg(pfce->dev, sr->req->src, sr->src_nents,
+		dma_unmap_sg(pfce->dev, sr->src_sg, sr->src_nents,
 			     DMA_TO_DEVICE);
 	}
 
@@ -847,10 +1018,24 @@ static bool pfce_stage_one(struct pfce_dev *pfce)
 		pfce->since_irq++;
 	}
 
-	pfce_msg_aes_pack(&pfce->transport.mu, sr->chain_mode, sr->encrypt,
-			  sr->key_slot, sr->req->iv, sr->src_dma, sr->dst_dma,
-			  sr->req->cryptlen, pfce->batch.slot, flag, sr->status_buf,
-			  sr->status_buf_dma);
+	if (pfce_is_aead(sr->chain_mode)) {
+		struct aead_request *req = sr->req;
+
+		pfce_msg_gcm_pack(&pfce->transport.mu, sr->encrypt,
+				  sr->key_slot, req->iv, GCM_AES_IV_SIZE,
+				  sr->src_dma, sr->dst_dma, sr->cryptlen,
+				  sr->tag_dma, sr->taglen, sr->aad_dma,
+				  sr->aadlen, pfce->batch.slot, flag,
+				  sr->status_buf, sr->status_buf_dma);
+	} else {
+		struct skcipher_request *req = sr->req;
+
+		pfce_msg_aes_pack(&pfce->transport.mu, sr->chain_mode,
+				  sr->encrypt, sr->key_slot, req->iv,
+				  sr->src_dma, sr->dst_dma, sr->cryptlen,
+				  pfce->batch.slot, flag, sr->status_buf,
+				  sr->status_buf_dma);
+	}
 
 	pfce->batch.sr[pfce->batch.slot] = sr;
 	pfce->batch.mask |= BIT(pfce->batch.slot);
@@ -906,10 +1091,11 @@ static void pfce_flush_batch(struct pfce_dev *pfce)
 		/* Never reached the engine: fail the batch here. */
 		for (i = 0; i < pfce->batch.slot; i++) {
 			struct pfce_sw_req *sr = pfce->batch.sr[i];
-			struct skcipher_request *req = sr->req;
+			enum pfce_aes_chain_mode mode = sr->chain_mode;
+			void *req = sr->req;
 
 			pfce_release_slot(pfce, sr);
-			pfce_finalize(pfce->engine, req, ret);
+			pfce_finalize(pfce->engine, mode, req, ret);
 		}
 		goto done;
 	}
@@ -957,8 +1143,9 @@ static void pfce_reap(struct pfce_dev *pfce)
 	u32 done_id = pfce_msg_done_id(&pfce->transport.mu);
 
 	for (;;) {
-		struct skcipher_request *req;
+		enum pfce_aes_chain_mode mode;
 		struct pfce_sw_req *sr;
+		void *req;
 		int err = 0;
 
 		scoped_guard(spinlock_irqsave, &pfce->lock) {
@@ -982,13 +1169,24 @@ static void pfce_reap(struct pfce_dev *pfce)
 		 * so anything other than the preset success value is an error.
 		 * Each request carries its own, so one failure does not taint
 		 * the requests around it.
+		 *
+		 * A GCM decrypt whose tag does not verify reports itself the
+		 * same way, but it is not a device failure: it is the answer
+		 * the caller asked for. Report it as -EBADMSG and without a
+		 * message, so a stream of forged packets cannot flood the log.
 		 */
 		if (sr->status_buf->status_code != PFCE_PACK_MSG_STATUS_SUCCESS) {
-			dev_err(pfce->dev,
-				"request failed: status 0x%x, error info 0x%x\n",
-				sr->status_buf->status_code,
-				sr->status_buf->error_info);
-			err = -EIO;
+			if (pfce_is_aead(sr->chain_mode) && !sr->encrypt &&
+			    sr->status_buf->error_info ==
+			    PFCE_EINFO_VERIFY_FAILED) {
+				err = -EBADMSG;
+			} else {
+				dev_err(pfce->dev,
+					"request failed: status 0x%x, error info 0x%x\n",
+					sr->status_buf->status_code,
+					sr->status_buf->error_info);
+				err = -EIO;
+			}
 		}
 
 		pfce->stats.reaped++;
@@ -1000,11 +1198,21 @@ static void pfce_reap(struct pfce_dev *pfce)
 		 * read, so a failed request leaves it untouched.
 		 */
 		if (!err && sr->chain_mode == PFCE_AES_CHAIN_CTR)
-			pfce_ctr_advance_iv(sr->req);
+			pfce_ctr_advance_iv(sr);
 
+		/*
+		 * The tag firmware produced for an encrypt lives in the staging
+		 * buffer, and belongs at the end of the caller's destination
+		 * scatterlist. Copied before the slot is released, because that
+		 * is what hands the buffer to the next request.
+		 */
+		if (!err && pfce_is_aead(sr->chain_mode) && sr->encrypt)
+			pfce_gcm_copy_out_tag(pfce, sr);
+
+		mode = sr->chain_mode;
 		req = sr->req;
 		pfce_release_slot(pfce, sr);
-		pfce_finalize(pfce->engine, req, err);
+		pfce_finalize(pfce->engine, mode, req, err);
 	}
 }
 
@@ -1072,6 +1280,104 @@ static int pfce_fallback_crypt(struct skcipher_request *req)
  * Hand a request to the consumer. Runs in the crypto engine thread; it maps the
  * request, puts it in the ring and returns without waiting for the engine.
  */
+/*
+ * Claim the next ring slot for a request. Returns the slot, or NULL when the
+ * ring cannot take the request and it should be retried; the caller turns that
+ * into -ENOSPC. Shared by both request types, so it records only what does not
+ * depend on which one this is.
+ */
+static struct pfce_sw_req *pfce_claim_slot(struct pfce_dev *pfce, void *req,
+					   enum pfce_aes_chain_mode chain_mode,
+					   bool encrypt, u8 key_slot)
+{
+	struct pfce_sw_req *sr;
+
+	guard(spinlock_irqsave)(&pfce->lock);
+
+	sr = &pfce->sw_ring.slot[pfce->sw_ring.head];
+
+	/*
+	 * Admit against how much of the ring is in use, not against how
+	 * far ahead the producer has run. A slot stays in use from here
+	 * until the reaper has unmapped it, so the occupancy is what
+	 * says whether there is room; the queued count has already
+	 * dropped the staged and in-flight ones.
+	 */
+	if (pfce->sw_ring.occupancy >= PFCE_SW_FIFO_DEPTH) {
+		/*
+		 * Ring full. The caller returns -ENOSPC, which makes the
+		 * crypto engine put the request back at the head of its queue
+		 * and retry it, preserving order. Kick the consumer as well, so
+		 * progress does not depend on another request arriving.
+		 */
+		atomic64_inc(&pfce->stats.enospc);
+		queue_work(pfce->consumer.wq, &pfce->consumer.work);
+		return NULL;
+	}
+
+	/*
+	 * With the occupancy counted for a slot's whole lifetime, the
+	 * head cannot land on a slot that is still in use. If it does,
+	 * the accounting is wrong somewhere: say so, and back off
+	 * rather than overwrite a live descriptor, which would leave
+	 * the reaper unmapping a scatterlist this request has replaced.
+	 */
+	if (WARN_ONCE(sr->state != SR_FREE,
+		      "pfce: slot %u in state %d, occupancy %u\n",
+		      pfce->sw_ring.head, sr->state,
+		      pfce->sw_ring.occupancy)) {
+		/*
+		 * Counted separately from the ring-full case: that one
+		 * is ordinary backpressure, this one is a bug. The
+		 * warning above only fires once, so the counter is
+		 * what shows whether it kept happening.
+		 */
+		atomic64_inc(&pfce->stats.slot_busy);
+		queue_work(pfce->consumer.wq, &pfce->consumer.work);
+		return NULL;
+	}
+
+	sr->req = req;
+	sr->encrypt = encrypt;
+	sr->chain_mode = chain_mode;
+	sr->key_slot = key_slot;
+
+	pfce->sw_ring.head = (pfce->sw_ring.head + 1) % PFCE_SW_FIFO_DEPTH;
+	pfce->sw_ring.count++;
+	pfce->sw_ring.occupancy++;
+
+	return sr;
+}
+
+/*
+ * Give back a slot that was claimed but never published. It is still the most
+ * recently claimed one, so the head can simply step back over it.
+ */
+static void pfce_drop_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
+{
+	guard(spinlock_irqsave)(&pfce->lock);
+
+	pfce->sw_ring.head = (pfce->sw_ring.head + PFCE_SW_FIFO_DEPTH - 1) %
+			     PFCE_SW_FIFO_DEPTH;
+	pfce->sw_ring.count--;
+	pfce->sw_ring.occupancy--;
+	sr->req = NULL;
+	sr->state = SR_FREE;
+}
+
+/* Publish a fully described slot and prompt the consumer to stage it. */
+static void pfce_publish_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
+{
+	/*
+	 * Published only now that the slot is fully described, so the consumer
+	 * never sees a half-built descriptor.
+	 */
+	scoped_guard(spinlock_irqsave, &pfce->lock)
+		sr->state = SR_QUEUED;
+
+	queue_work(pfce->consumer.wq, &pfce->consumer.work);
+}
+
 static int pfce_skcipher_do_one_req(struct crypto_engine *engine, void *areq)
 {
 	struct skcipher_request *req = skcipher_request_cast(areq);
@@ -1083,97 +1389,204 @@ static int pfce_skcipher_do_one_req(struct crypto_engine *engine, void *areq)
 	int ret;
 
 	if (rctx->use_fallback) {
-		pfce_finalize(engine, req, pfce_fallback_crypt(req));
+		pfce_finalize(engine, ctx->chain_mode, req,
+			      pfce_fallback_crypt(req));
 		return 0;
 	}
 
-	/* Claim a slot. */
-	scoped_guard(spinlock_irqsave, &pfce->lock) {
-		sr = &pfce->sw_ring.slot[pfce->sw_ring.head];
+	sr = pfce_claim_slot(pfce, req, ctx->chain_mode, rctx->encrypt,
+			     ctx->key_slot);
+	if (!sr)
+		return -ENOSPC;
 
-		/*
-		 * Admit against how much of the ring is in use, not against how
-		 * far ahead the producer has run. A slot stays in use from here
-		 * until the reaper has unmapped it, so the occupancy is what
-		 * says whether there is room; the queued count has already
-		 * dropped the staged and in-flight ones.
-		 */
-		if (pfce->sw_ring.occupancy >= PFCE_SW_FIFO_DEPTH) {
-			/*
-			 * Ring full. Returning -ENOSPC makes the crypto engine
-			 * put the request back at the head of its queue and
-			 * retry it, which preserves order. Kick the consumer as
-			 * well, so progress does not depend on another request
-			 * arriving.
-			 */
-			atomic64_inc(&pfce->stats.enospc);
-			queue_work(pfce->consumer.wq, &pfce->consumer.work);
-			return -ENOSPC;
-		}
+	sr->cryptlen = req->cryptlen;
+	sr->src_sg = req->src;
+	sr->dst_sg = req->dst;
 
-		/*
-		 * With the occupancy counted for a slot's whole lifetime, the
-		 * head cannot land on a slot that is still in use. If it does,
-		 * the accounting is wrong somewhere: say so, and back off
-		 * rather than overwrite a live descriptor, which would leave
-		 * the reaper unmapping a scatterlist this request has replaced.
-		 */
-		if (WARN_ONCE(sr->state != SR_FREE,
-			      "pfce: slot %u in state %d, occupancy %u\n",
-			      pfce->sw_ring.head, sr->state,
-			      pfce->sw_ring.occupancy)) {
-			/*
-			 * Counted separately from the ring-full case: that one
-			 * is ordinary backpressure, this one is a bug. The
-			 * warning above only fires once, so the counter is
-			 * what shows whether it kept happening.
-			 */
-			atomic64_inc(&pfce->stats.slot_busy);
-			queue_work(pfce->consumer.wq, &pfce->consumer.work);
-			return -ENOSPC;
-		}
-
-		sr->req = req;
-		sr->encrypt = rctx->encrypt;
-		sr->chain_mode = ctx->chain_mode;
-		sr->key_slot = ctx->key_slot;
-
-		pfce->sw_ring.head = (pfce->sw_ring.head + 1) %
-				     PFCE_SW_FIFO_DEPTH;
-		pfce->sw_ring.count++;
-		pfce->sw_ring.occupancy++;
+	ret = pfce_map_request(pfce, sr);
+	if (ret) {
+		pfce_drop_slot(pfce, sr);
+		pfce_finalize(engine, ctx->chain_mode, req, ret);
+		return 0;
 	}
 
-	ret = pfce_map_request(pfce, sr, req);
-	if (ret)
-		goto err_drop_slot;
+	pfce_publish_slot(pfce, sr);
+
+	return 0;
+}
+
+/*
+ * Run a request on the software AEAD fallback. Synchronous like the skcipher
+ * one, so the request is done by the time this returns.
+ */
+static int pfce_fallback_aead_crypt(struct aead_request *req)
+{
+	struct crypto_aead *tfm = crypto_aead_reqtfm(req);
+	struct pfce_cipher_ctx *ctx = crypto_aead_ctx(tfm);
+	struct pfce_aead_req_ctx *rctx = aead_request_ctx(req);
+
+	atomic64_inc(&ctx->pfce->stats.fallback[rctx->fb_reason]);
+
+	aead_request_set_tfm(&rctx->fallback_req, ctx->fallback_aead);
+	aead_request_set_callback(&rctx->fallback_req, req->base.flags,
+				  NULL, NULL);
+	aead_request_set_crypt(&rctx->fallback_req, req->src, req->dst,
+			       req->cryptlen, req->iv);
+	aead_request_set_ad(&rctx->fallback_req, req->assoclen);
+
+	return rctx->encrypt ?
+	       crypto_aead_encrypt(&rctx->fallback_req) :
+	       crypto_aead_decrypt(&rctx->fallback_req);
+}
+
+/*
+ * Gather the parts of a GCM request the descriptor names separately from the
+ * payload: the associated data, and on a decrypt the tag to verify against.
+ *
+ * Both are copied into per-slot staging buffers rather than mapped in place.
+ * They are small and they sit in the same scatterlist as the payload, so
+ * naming them to the engine directly would need two more mappings of a list
+ * that may well be fragmented, for a handful of bytes.
+ */
+static void pfce_gcm_stage_aad_and_tag(struct pfce_dev *pfce,
+				       struct pfce_sw_req *sr)
+{
+	struct aead_request *req = sr->req;
+
+	if (sr->aadlen) {
+		scatterwalk_map_and_copy(sr->aad, req->src, 0, sr->aadlen, 0);
+		dma_sync_single_for_device(pfce->dev, sr->aad_dma, sr->aadlen,
+					   DMA_TO_DEVICE);
+	}
 
 	/*
-	 * Publish the slot only now that it is fully described, so the consumer
-	 * never sees a half-built descriptor.
+	 * On an encrypt the tag buffer is an output, so there is nothing to
+	 * seed it with. On a decrypt it carries the tag the caller expects,
+	 * which sits just past the payload in the source list.
 	 */
-	scoped_guard(spinlock_irqsave, &pfce->lock)
-		sr->state = SR_QUEUED;
+	if (!sr->encrypt) {
+		scatterwalk_map_and_copy(sr->tag, req->src,
+					 sr->aadlen + sr->cryptlen,
+					 sr->taglen, 0);
+		dma_sync_single_for_device(pfce->dev, sr->tag_dma, sr->taglen,
+					   DMA_TO_DEVICE);
+	}
+}
 
-	queue_work(pfce->consumer.wq, &pfce->consumer.work);
+/*
+ * True when the payload occupies a scatterlist entry of its own, with the
+ * associated data ending exactly where that entry starts and the entry holding
+ * exactly @payload_len bytes.
+ *
+ * The descriptor names the payload by address and length, so it cannot
+ * describe a payload that shares an entry with the associated data before it
+ * or the tag after it. Checking the layout here is what lets the mapping path
+ * stay the one the chaining modes use. On a decrypt the source tag must
+ * therefore sit in a following entry, not in the payload one.
+ */
+static bool pfce_gcm_payload_is_separate(struct scatterlist *sg, u32 assoclen,
+					 u32 payload_len,
+					 struct scatterlist **payload)
+{
+	unsigned int skipped = 0;
+
+	/* Walk whole entries until the associated data has been accounted for. */
+	while (sg && skipped < assoclen) {
+		skipped += sg->length;
+		sg = sg_next(sg);
+	}
+
+	if (skipped != assoclen || !sg)
+		return false;
+
+	if (sg->length != payload_len)
+		return false;
+
+	*payload = sg;
+
+	return true;
+}
+
+static int pfce_aead_do_one_req(struct crypto_engine *engine, void *areq)
+{
+	struct aead_request *req = aead_request_cast(areq);
+	struct crypto_aead *tfm = crypto_aead_reqtfm(req);
+	struct pfce_aead_req_ctx *rctx = aead_request_ctx(req);
+	struct pfce_cipher_ctx *ctx = crypto_aead_ctx(tfm);
+	struct scatterlist *src_payload, *dst_payload;
+	struct pfce_dev *pfce = ctx->pfce;
+	struct pfce_sw_req *sr;
+	int ret;
+
+	if (rctx->use_fallback) {
+		pfce_finalize(engine, ctx->chain_mode, req,
+			      pfce_fallback_aead_crypt(req));
+		return 0;
+	}
+
+	sr = pfce_claim_slot(pfce, req, ctx->chain_mode, rctx->encrypt,
+			     ctx->key_slot);
+	if (!sr)
+		return -ENOSPC;
+
+	/*
+	 * The payload of a decrypt is what is left once the tag at the end is
+	 * set aside; for an encrypt the tag is not there yet.
+	 */
+	sr->taglen = crypto_aead_authsize(tfm);
+	sr->aadlen = req->assoclen;
+	sr->cryptlen = rctx->encrypt ? req->cryptlen
+				     : req->cryptlen - sr->taglen;
+
+	/*
+	 * Checked once the lengths are known, because the payload entry is
+	 * found by walking past the associated data. A layout the descriptor
+	 * cannot name is served in software instead.
+	 *
+	 * The source and destination are walked separately and against
+	 * different lengths: on a decrypt the source carries the tag after the
+	 * payload while the destination does not, and on an encrypt it is the
+	 * other way round. An in-place request has one list, so the two walks
+	 * would disagree about the entry length; it is given the source walk
+	 * only, which is the list the engine both reads and writes.
+	 */
+	if (req->src == req->dst) {
+		if (!pfce_gcm_payload_is_separate(req->src, sr->aadlen,
+						  sr->cryptlen, &src_payload))
+			goto fallback_layout;
+
+		dst_payload = src_payload;
+	} else {
+		if (!pfce_gcm_payload_is_separate(req->src, sr->aadlen,
+						  sr->cryptlen, &src_payload))
+			goto fallback_layout;
+
+		if (!pfce_gcm_payload_is_separate(req->dst, sr->aadlen,
+						  sr->cryptlen, &dst_payload))
+			goto fallback_layout;
+	}
+
+	sr->src_sg = src_payload;
+	sr->dst_sg = dst_payload;
+
+	ret = pfce_map_request(pfce, sr);
+	if (ret) {
+		pfce_drop_slot(pfce, sr);
+		pfce_finalize(engine, ctx->chain_mode, req, ret);
+		return 0;
+	}
+
+	pfce_gcm_stage_aad_and_tag(pfce, sr);
+
+	pfce_publish_slot(pfce, sr);
 
 	return 0;
 
-err_drop_slot:
-	/*
-	 * The slot was never published, and this is still the most recently
-	 * claimed one, so it can simply be given back.
-	 */
-	scoped_guard(spinlock_irqsave, &pfce->lock) {
-		pfce->sw_ring.head = (pfce->sw_ring.head + PFCE_SW_FIFO_DEPTH - 1) %
-				     PFCE_SW_FIFO_DEPTH;
-		pfce->sw_ring.count--;
-		pfce->sw_ring.occupancy--;
-		sr->req = NULL;
-		sr->state = SR_FREE;
-	}
-
-	pfce_finalize(engine, req, ret);
+fallback_layout:
+	pfce_drop_slot(pfce, sr);
+	rctx->fb_reason = PFCE_FB_LAYOUT;
+	pfce_finalize(engine, ctx->chain_mode, req,
+		      pfce_fallback_aead_crypt(req));
 
 	return 0;
 }
@@ -1238,6 +1651,74 @@ static int pfce_skcipher_encrypt(struct skcipher_request *req)
 static int pfce_skcipher_decrypt(struct skcipher_request *req)
 {
 	return pfce_skcipher_crypt(req, false);
+}
+
+static int pfce_aead_crypt(struct aead_request *req, bool encrypt)
+{
+	struct crypto_aead *tfm = crypto_aead_reqtfm(req);
+	struct pfce_cipher_ctx *ctx = crypto_aead_ctx(tfm);
+	struct pfce_aead_req_ctx *rctx = aead_request_ctx(req);
+	unsigned int taglen = crypto_aead_authsize(tfm);
+	unsigned int payload = req->cryptlen;
+	int ret;
+
+	rctx->encrypt = encrypt;
+
+	/*
+	 * The tag is part of the ciphertext, so on a decrypt it is included in
+	 * cryptlen and has to come off before the payload is judged.
+	 */
+	if (!encrypt) {
+		if (req->cryptlen < taglen)
+			return -EINVAL;
+
+		payload = req->cryptlen - taglen;
+	}
+
+	/*
+	 * Gated as the chaining modes are, for the same reasons: the engine
+	 * needs a key, works a whole block at a time and cannot describe a
+	 * payload beyond one descriptor.
+	 *
+	 * GCM is a stream mode, so a caller may legitimately submit a payload
+	 * that is not a whole number of blocks, and an empty one is valid as
+	 * well -- it still produces a tag over the associated data. Both go to
+	 * the fallback rather than being split, which keeps the single counter
+	 * and the single tag in one implementation.
+	 *
+	 * The associated data is bounded too, because it is staged through a
+	 * buffer of its own.
+	 */
+	rctx->use_fallback = true;
+	if (!ctx->key_valid)
+		rctx->fb_reason = PFCE_FB_NO_KEY;
+	else if (!payload || !IS_ALIGNED(payload, AES_BLOCK_SIZE))
+		rctx->fb_reason = PFCE_FB_UNALIGNED;
+	else if (payload > PFCE_MAX_BUFFER_SIZE ||
+		 req->assoclen > PFCE_MAX_AAD_SIZE)
+		rctx->fb_reason = PFCE_FB_TOO_BIG;
+	else
+		rctx->use_fallback = false;
+
+	ret = crypto_transfer_aead_request_to_engine(ctx->pfce->engine, req);
+
+	/* Stopped across a suspend, exactly as for a skcipher. */
+	if (ret == -ESHUTDOWN) {
+		rctx->fb_reason = PFCE_FB_STOPPED;
+		return pfce_fallback_aead_crypt(req);
+	}
+
+	return ret;
+}
+
+static int pfce_aead_encrypt(struct aead_request *req)
+{
+	return pfce_aead_crypt(req, true);
+}
+
+static int pfce_aead_decrypt(struct aead_request *req)
+{
+	return pfce_aead_crypt(req, false);
 }
 
 static int pfce_cra_init(struct crypto_skcipher *tfm)
@@ -1348,10 +1829,38 @@ static void pfce_erase_key_slot(struct pfce_dev *pfce, u32 slot)
 	pfce_retry_dirty_slots(pfce);
 }
 
-static void pfce_cra_exit(struct crypto_skcipher *tfm)
+static int pfce_aead_cra_init(struct crypto_aead *tfm)
 {
-	struct pfce_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
+	struct aead_alg *alg = crypto_aead_alg(tfm);
+	struct pfce_cipher_ctx *ctx = crypto_aead_ctx(tfm);
+	const char *name = crypto_tfm_alg_name(&tfm->base);
+	struct pfce_skcipher_alg *p_alg;
+	struct aead_engine_alg *ealg;
 
+	ealg = container_of(alg, struct aead_engine_alg, base);
+	p_alg = container_of(ealg, struct pfce_skcipher_alg, aead);
+	ctx->pfce = p_alg->pfce;
+	ctx->chain_mode = p_alg->chain_mode;
+
+	ctx->fallback_aead = crypto_alloc_aead(name, 0, CRYPTO_ALG_ASYNC |
+					       CRYPTO_ALG_NEED_FALLBACK);
+	if (IS_ERR(ctx->fallback_aead))
+		return dev_err_probe(ctx->pfce->dev, PTR_ERR(ctx->fallback_aead),
+				     "failed to allocate %s fallback\n", name);
+
+	crypto_aead_set_reqsize(tfm, sizeof(struct pfce_aead_req_ctx) +
+				crypto_aead_reqsize(ctx->fallback_aead));
+
+	return 0;
+}
+
+/*
+ * Release the engine key slot a transform holds. Shared by both transform
+ * types, because the slot is engine state and has nothing to do with which
+ * kind of transform claimed it.
+ */
+static void pfce_release_key(struct pfce_cipher_ctx *ctx)
+{
 	/*
 	 * Reached only once the crypto API has dropped the last reference to
 	 * this transform, so nothing of ours can still be in flight for it and
@@ -1370,7 +1879,22 @@ static void pfce_cra_exit(struct crypto_skcipher *tfm)
 	}
 
 	memzero_explicit(ctx->key, sizeof(ctx->key));
+}
+
+static void pfce_cra_exit(struct crypto_skcipher *tfm)
+{
+	struct pfce_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
+
+	pfce_release_key(ctx);
 	crypto_free_skcipher(ctx->fallback);
+}
+
+static void pfce_aead_cra_exit(struct crypto_aead *tfm)
+{
+	struct pfce_cipher_ctx *ctx = crypto_aead_ctx(tfm);
+
+	pfce_release_key(ctx);
+	crypto_free_aead(ctx->fallback_aead);
 }
 
 /*
@@ -1387,6 +1911,10 @@ static void pfce_cra_exit(struct crypto_skcipher *tfm)
  * submit any length, and only the engine insists on whole blocks. An entry
  * that leaves cra_blocksize at zero gets the AES block size instead, so the
  * block modes do not have to repeat it.
+ *
+ * GCM is the one AEAD entry, so it names no keysizes: an AEAD declares what it
+ * accepts through its setkey rather than in the algorithm. It is a stream mode
+ * as well, hence the block size of one.
  */
 static struct pfce_skcipher_alg pfce_driver_algs[] = {
 	{
@@ -1426,6 +1954,18 @@ static struct pfce_skcipher_alg pfce_driver_algs[] = {
 		},
 		.chain_mode = PFCE_AES_CHAIN_CTR,
 	},
+	{
+		.aead.base = {
+			.base = {
+				.cra_name = "gcm(aes)",
+				.cra_driver_name = "gcm-aes-pfce",
+				.cra_blocksize = 1,
+			},
+			.ivsize = GCM_AES_IV_SIZE,
+			.maxauthsize = AES_BLOCK_SIZE,
+		},
+		.chain_mode = PFCE_AES_CHAIN_GCM,
+	},
 };
 
 /*
@@ -1457,6 +1997,26 @@ static void pfce_skcipher_alg_init(struct pfce_skcipher_alg *t_alg)
 	alg->exit = pfce_cra_exit;
 
 	t_alg->skcipher.op.do_one_request = pfce_skcipher_do_one_req;
+}
+
+/* The same, for the AEAD entry. */
+static void pfce_aead_alg_init(struct pfce_skcipher_alg *t_alg)
+{
+	struct aead_alg *alg = &t_alg->aead.base;
+
+	alg->base.cra_module = THIS_MODULE;
+	alg->base.cra_priority = PFCE_CRYPT_PRIORITY;
+	alg->base.cra_ctxsize = sizeof(struct pfce_cipher_ctx);
+	alg->base.cra_flags |= CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK;
+
+	alg->setkey = pfce_gcm_setkey;
+	alg->setauthsize = pfce_gcm_setauthsize;
+	alg->encrypt = pfce_aead_encrypt;
+	alg->decrypt = pfce_aead_decrypt;
+	alg->init = pfce_aead_cra_init;
+	alg->exit = pfce_aead_cra_exit;
+
+	t_alg->aead.op.do_one_request = pfce_aead_do_one_req;
 }
 
 /*
@@ -1671,6 +2231,22 @@ static int pfce_alloc_sw_ring(struct pfce_dev *pfce)
 						     GFP_KERNEL);
 		if (!sr->bounce_dst)
 			return -ENOMEM;
+
+		/*
+		 * Staging buffers for the parts of a GCM request that are not
+		 * the payload. Allocated for every slot, because any slot may
+		 * serve a GCM request, and kept for the lifetime of the device
+		 * like the bounce buffers above.
+		 */
+		sr->aad = dmam_alloc_coherent(pfce->dev, PFCE_MAX_AAD_SIZE,
+					      &sr->aad_dma, GFP_KERNEL);
+		if (!sr->aad)
+			return -ENOMEM;
+
+		sr->tag = dmam_alloc_coherent(pfce->dev, AES_BLOCK_SIZE,
+					      &sr->tag_dma, GFP_KERNEL);
+		if (!sr->tag)
+			return -ENOMEM;
 	}
 
 	return 0;
@@ -1787,7 +2363,11 @@ static void pfce_unregister_algs(void)
 		if (!t_alg->registered)
 			continue;
 
-		crypto_engine_unregister_skcipher(&t_alg->skcipher);
+		if (pfce_is_aead(t_alg->chain_mode))
+			crypto_engine_unregister_aead(&t_alg->aead);
+		else
+			crypto_engine_unregister_skcipher(&t_alg->skcipher);
+
 		t_alg->registered = false;
 	}
 }
@@ -1808,16 +2388,23 @@ static int pfce_register_algs(struct pfce_dev *pfce)
 
 	for (i = 0; i < ARRAY_SIZE(pfce_driver_algs); i++) {
 		struct pfce_skcipher_alg *t_alg = &pfce_driver_algs[i];
+		const char *name;
 
 		t_alg->pfce = pfce;
 
-		pfce_skcipher_alg_init(t_alg);
+		if (pfce_is_aead(t_alg->chain_mode)) {
+			pfce_aead_alg_init(t_alg);
+			name = t_alg->aead.base.base.cra_driver_name;
+			ret = crypto_engine_register_aead(&t_alg->aead);
+		} else {
+			pfce_skcipher_alg_init(t_alg);
+			name = t_alg->skcipher.base.base.cra_driver_name;
+			ret = crypto_engine_register_skcipher(&t_alg->skcipher);
+		}
 
-		ret = crypto_engine_register_skcipher(&t_alg->skcipher);
 		if (ret) {
 			dev_warn(pfce->dev, "%s registration failed: %d\n",
-				 t_alg->skcipher.base.base.cra_driver_name,
-				 ret);
+				 name, ret);
 			continue;
 		}
 

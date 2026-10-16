@@ -35,6 +35,11 @@
  * A CTR descriptor has the same shape as a CBC one, with the four words after
  * the seven shared ones holding the initial counter block instead of the IV,
  * most significant word first.
+ *
+ * A GCM descriptor extends that again: after the four IV words it carries the
+ * length and the address of the additional authenticated data, and it reuses
+ * the digest word of the shared prefix as the address of the authentication
+ * tag.
  */
 #define PFCE_ECB_ENC		0x60
 #define PFCE_ECB_DEC		0x61
@@ -45,6 +50,9 @@
 #define PFCE_CTR_ENC		0x6C
 #define PFCE_CTR_DEC		0x6D
 #define PFCE_CTR_SZ		0x2C
+#define PFCE_GCM_ENC		0x68
+#define PFCE_GCM_DEC		0x69
+#define PFCE_GCM_SZ		0x34
 #define PFCE_IV_SZ		0x10
 
 /*
@@ -56,6 +64,7 @@ enum pfce_aes_chain_mode {
 	PFCE_AES_CHAIN_ECB,
 	PFCE_AES_CHAIN_CBC,
 	PFCE_AES_CHAIN_CTR,
+	PFCE_AES_CHAIN_GCM,
 };
 
 /*
@@ -66,6 +75,22 @@ enum pfce_aes_chain_mode {
 
 /* Position of the key slot in the descriptor flag word. */
 #define PFCE_KEY_SLOT_SHIFT	16
+
+/*
+ * A GCM descriptor packs two more lengths into the flag word: the tag size
+ * just above the flags, and the IV size in the top byte.
+ */
+#define PFCE_TAG_LEN_SHIFT	8
+#define PFCE_IV_LEN_SHIFT	24
+
+/*
+ * Error class firmware reports in the second byte of the status buffer when a
+ * request fails. Every failure rating shares the same low byte, so the class
+ * is what says which failure it was; this is the one that means an
+ * authentication tag did not verify, which is an ordinary outcome of a GCM
+ * decrypt rather than a fault of the device.
+ */
+#define PFCE_EINFO_VERIFY_FAILED	0x60
 
 /*
  * Flag bits in descriptor word 2:
@@ -80,6 +105,12 @@ enum pfce_aes_chain_mode {
 void pfce_msg_aes_pack(struct pfce_mu_ctx *ctx, enum pfce_aes_chain_mode, bool encrypt,
 		       u8 keyslot, const u8 *iv, dma_addr_t src, dma_addr_t dst, u32 len,
 		       u32 slot, u8 flag, struct pfce_status_buf *status_buf,
+		       dma_addr_t status_buf_dma);
+void pfce_msg_gcm_pack(struct pfce_mu_ctx *ctx, bool encrypt, u8 keyslot,
+		       const u8 *iv, u32 ivlen, dma_addr_t src, dma_addr_t dst,
+		       u32 len, dma_addr_t tag, u32 taglen, dma_addr_t aad,
+		       u32 aadlen, u32 slot, u8 flag,
+		       struct pfce_status_buf *status_buf,
 		       dma_addr_t status_buf_dma);
 void pfce_msg_set_irq(struct pfce_mu_ctx *ctx, u32 slot);
 u32 pfce_msg_done_id(struct pfce_mu_ctx *ctx);
