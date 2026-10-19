@@ -56,15 +56,39 @@
 #define PFCE_IV_SZ		0x10
 
 /*
+ * HMAC request descriptors. Shorter than any of the cipher ones: an HMAC
+ * request names one input buffer and the place to put the digest, so it stops
+ * after the input address and carries neither an output buffer nor an IV.
+ *
+ * Generate writes the digest at the digest address. Verify reads the expected
+ * digest from there instead and reports the comparison through the status
+ * buffer, so neither direction needs a second buffer.
+ */
+#define PFCE_HMAC_GEN		0x88
+#define PFCE_HMAC_VRFY		0x89
+#define PFCE_HMAC_SZ		0x18
+
+/*
+ * Hash algorithm of a request, in the flag word. The field is the one the
+ * cipher modes leave at zero to ask for no digest at all.
+ */
+#define PFCE_HASH_ALGO_SHIFT	4
+
+/*
  * AES chaining mode of a request. Selects the descriptor command ids, the
  * size declared in its header and whether it carries an IV; nothing else
  * about a request depends on it.
+ *
+ * PFCE_AES_CHAIN_HMAC is not a chaining mode at all, but it names the one
+ * other descriptor shape the driver builds, so the request paths can keep
+ * deciding everything from this one field.
  */
 enum pfce_aes_chain_mode {
 	PFCE_AES_CHAIN_ECB,
 	PFCE_AES_CHAIN_CBC,
 	PFCE_AES_CHAIN_CTR,
 	PFCE_AES_CHAIN_GCM,
+	PFCE_AES_CHAIN_HMAC,
 };
 
 /*
@@ -112,6 +136,11 @@ void pfce_msg_gcm_pack(struct pfce_mu_ctx *ctx, bool encrypt, u8 keyslot,
 		       u32 aadlen, u32 slot, u8 flag,
 		       struct pfce_status_buf *status_buf,
 		       dma_addr_t status_buf_dma);
+void pfce_msg_hmac_pack(struct pfce_mu_ctx *ctx, bool generate, u8 keyslot,
+			u32 hash_algo, dma_addr_t src, u32 len,
+			dma_addr_t digest, u32 slot, u8 flag,
+			struct pfce_status_buf *status_buf,
+			dma_addr_t status_buf_dma);
 void pfce_msg_set_irq(struct pfce_mu_ctx *ctx, u32 slot);
 u32 pfce_msg_done_id(struct pfce_mu_ctx *ctx);
 

@@ -29,6 +29,21 @@
 #define PFCE_LOAD_AES_KEY_REQ_SZ	0x2C
 #define PFCE_LOAD_AES_KEY_RSP_SZ	0x08
 
+/*
+ * Load a key into the HMAC key cache, which is separate from the AES one and
+ * holds a key as long as the block size of the hash it is used with, so the
+ * request is correspondingly longer. The algorithm the key belongs to is named
+ * in the request, because the engine derives the padding from it.
+ *
+ * The request is a header word, a word naming the slot and the algorithm, the
+ * key area, and a trailing checksum word.
+ */
+#define PFCE_LOAD_HMAC_KEY_REQ		0x45
+#define PFCE_LOAD_HMAC_KEY_KEY_WORDS	34U
+#define PFCE_LOAD_HMAC_KEY_REQ_SZ	\
+	((3U + PFCE_LOAD_HMAC_KEY_KEY_WORDS) * sizeof(u32))
+#define PFCE_LOAD_HMAC_KEY_RSP_SZ	0x08
+
 /* Hand the slots named by the mask to the engine. */
 #define PFCE_PUSH_REQ(mask)		(0xB0 | (mask))
 #define PFCE_PUSH_REQ_SZ		0x04

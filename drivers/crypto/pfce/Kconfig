@@ -4,6 +4,8 @@ config CRYPTO_DEV_PFCE
 	tristate "NXP PFCE (PRIME Fast Crypto Engine)"
 	depends on IMX_MBOX && IMX_SEC_ENCLAVE && ARCH_MXC && ARM64 && OF
 	select CRYPTO_SKCIPHER
+	select CRYPTO_AEAD
+	select CRYPTO_HASH
 	select CRYPTO_ENGINE
 	help
 	  Enables support for the PRIME Fast Crypto Engine (PFCE) found in the
