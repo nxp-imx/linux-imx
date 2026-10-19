@@ -15,10 +15,13 @@
 #include <crypto/engine.h>
 #include <crypto/gcm.h>
 #include <crypto/internal/aead.h>
+#include <crypto/internal/hash.h>
 #include <crypto/internal/skcipher.h>
+#include <crypto/sha2.h>
 #include <crypto/scatterwalk.h>
 #include <linux/array_size.h>
 #include <linux/bitmap.h>
+#include <linux/build_bug.h>
 #include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -184,6 +187,10 @@ enum pfce_sr_state {
  * @tag: staging buffer holding the authentication tag of a GCM request
  * @tag_dma: DMA address of @tag
  * @taglen: length of the tag at @tag
+ * @hash_algo: digest an HMAC request asks for, one of PFCE_HASH_*
+ * @digest: staging buffer holding the digest of an HMAC request
+ * @digest_dma: DMA address of @digest
+ * @digestlen: length of the digest at @digest
  * @status_buf: status buffer firmware writes on failure
  * @status_buf_dma: DMA address of @status_buf
  *
@@ -234,6 +241,11 @@ struct pfce_sw_req {
 	void *tag;
 	dma_addr_t tag_dma;
 	u32 taglen;
+
+	u32 hash_algo;
+	void *digest;
+	dma_addr_t digest_dma;
+	u32 digestlen;
 
 	struct pfce_status_buf *status_buf;
 	dma_addr_t status_buf_dma;
@@ -420,6 +432,17 @@ struct pfce_dev {
 	DECLARE_BITMAP(key_slots_dirty, PFCE_MAX_KEY_SLOTS);
 	u8 key_slot_len[PFCE_MAX_KEY_SLOTS];
 
+	/*
+	 * The HMAC key cache is a separate bank of the same depth, indexed by
+	 * its own slot numbers, so it is tracked separately: a slot number
+	 * means nothing without knowing which cache it belongs to. There is no
+	 * dirty set for it because an HMAC key is retired by loading zeros over
+	 * it, and a failure to do that leaves the slot marked busy and is
+	 * reported; the cipher caches retry those, which needs the length that
+	 * only the AES request carries.
+	 */
+	DECLARE_BITMAP(hmac_key_slots, PFCE_MAX_KEY_SLOTS);
+
 	struct pfce_stats stats;
 	struct dentry *debugfs;
 
@@ -434,8 +457,11 @@ struct pfce_dev {
  * @pfce: device the transform is bound to
  * @fallback: software skcipher used for requests the engine cannot take
  * @fallback_aead: software AEAD used instead for a GCM transform
+ * @fallback_ahash: software hash used instead for an HMAC transform
  * @chain_mode: chaining mode this transform implements
  * @key_slot: engine key slot holding this transform's key
+ * @hash_algo: hash an HMAC transform computes, one of PFCE_HASH_*
+ * @digestlen: digest length of an HMAC transform, in bytes
  * @slot_owned: true once @key_slot has been claimed and this transform linked
  *		into the device list
  * @key_valid: true while @key_slot holds exactly @key
@@ -455,21 +481,36 @@ struct pfce_dev {
  * Exactly one of @fallback and @fallback_aead is set, chosen by @chain_mode:
  * a GCM transform needs an AEAD to fall back to, because the request it has to
  * serve carries associated data and a tag that a skcipher cannot express.
+ * An HMAC transform uses @fallback_ahash for the same reason.
+ *
+ * @key_slot indexes the AES key cache for a cipher transform and the HMAC one
+ * for a hash transform. The two caches are independent banks, so the number
+ * only means something together with @chain_mode.
+ *
+ * @key is sized for the longest key either cache takes, which is the HMAC one:
+ * a cipher key is at most 32 bytes, but an HMAC key may be as long as the
+ * block size of its hash.
  */
 struct pfce_cipher_ctx {
 	struct pfce_dev *pfce;
 	struct crypto_skcipher *fallback;
 	struct crypto_aead *fallback_aead;
+	struct crypto_ahash *fallback_ahash;
 	enum pfce_aes_chain_mode chain_mode;
 	u8 key_slot;
+	u32 hash_algo;
+	u32 digestlen;
 	bool slot_owned;
 	bool key_valid;
 
-	u8 key[AES_MAX_KEY_SIZE];
+	u8 key[PFCE_HMAC_KEY_MAX];
 	unsigned int keylen;
 
 	struct list_head list;
 };
+
+static_assert(PFCE_HMAC_KEY_MAX >= AES_MAX_KEY_SIZE,
+	      "key buffer must hold the longest key of either cache");
 
 /**
  * struct pfce_cipher_req_ctx - per-request state of a skcipher
@@ -509,9 +550,29 @@ struct pfce_aead_req_ctx {
 };
 
 /**
+ * struct pfce_ahash_req_ctx - per-request state of a hash
+ * @use_fallback: true when this request must not be offloaded
+ * @fb_reason: why it must not, valid only when @use_fallback is set
+ * @fallback_req: request used when running on the fallback
+ *
+ * A hash request has no direction, so there is no @encrypt here: the driver
+ * only ever asks the engine to generate a digest. The verify command exists,
+ * but the hash API has no operation that would use it; a caller compares the
+ * digest itself.
+ *
+ * @fallback_req must stay last, for the same reason as in the other two cases.
+ */
+struct pfce_ahash_req_ctx {
+	bool use_fallback;
+	enum pfce_fb_reason fb_reason;
+	struct ahash_request fallback_req;
+};
+
+/**
  * struct pfce_skcipher_alg - one algorithm this driver can offer
  * @skcipher: algorithm handed to the crypto engine, for a chaining mode
  * @aead: algorithm handed to the crypto engine instead, for GCM
+ * @ahash: algorithm handed to the crypto engine instead, for HMAC
  * @chain_mode: chaining mode its descriptors are built in
  * @pfce: device the algorithm runs on
  * @registered: true once the algorithm is live in /proc/crypto
@@ -521,7 +582,7 @@ struct pfce_aead_req_ctx {
  *
  * @skcipher and @aead share storage: an entry is one or the other, never both,
  * and @chain_mode says which. GCM is the only AEAD, so that is the only entry
- * whose @aead is the live member.
+ * whose @aead is the live member; likewise @ahash for the HMAC entries.
  *
  * @registered is what teardown walks, so an algorithm the device could not
  * offer is skipped rather than unregistered. It is per entry rather than a
@@ -532,6 +593,7 @@ struct pfce_skcipher_alg {
 	union {
 		struct skcipher_engine_alg skcipher;
 		struct aead_engine_alg aead;
+		struct ahash_engine_alg ahash;
 	};
 	enum pfce_aes_chain_mode chain_mode;
 	struct pfce_dev *pfce;
@@ -542,6 +604,12 @@ struct pfce_skcipher_alg {
 static bool pfce_is_aead(enum pfce_aes_chain_mode chain_mode)
 {
 	return chain_mode == PFCE_AES_CHAIN_GCM;
+}
+
+/* True when it is a hash rather than a cipher of either kind. */
+static bool pfce_is_ahash(enum pfce_aes_chain_mode chain_mode)
+{
+	return chain_mode == PFCE_AES_CHAIN_HMAC;
 }
 
 /*
@@ -579,7 +647,9 @@ static void pfce_finalize(struct crypto_engine *engine,
 			  int err)
 {
 	local_bh_disable();
-	if (pfce_is_aead(chain_mode))
+	if (pfce_is_ahash(chain_mode))
+		crypto_finalize_hash_request(engine, req, err);
+	else if (pfce_is_aead(chain_mode))
 		crypto_finalize_aead_request(engine, req, err);
 	else
 		crypto_finalize_skcipher_request(engine, req, err);
@@ -620,6 +690,31 @@ static void pfce_free_key_slot(struct pfce_dev *pfce, u32 slot)
 	guard(spinlock)(&pfce->lock);
 
 	__clear_bit(slot, pfce->key_slots);
+}
+
+/*
+ * The same, for the HMAC key cache. Kept apart from the cipher one because the
+ * two caches are independent banks and a slot number only means something
+ * alongside the cache it came from.
+ */
+static u32 pfce_claim_hmac_key_slot(struct pfce_dev *pfce)
+{
+	u32 slot;
+
+	guard(spinlock)(&pfce->lock);
+
+	slot = find_first_zero_bit(pfce->hmac_key_slots, PFCE_MAX_KEY_SLOTS);
+	if (slot < PFCE_MAX_KEY_SLOTS)
+		__set_bit(slot, pfce->hmac_key_slots);
+
+	return slot;
+}
+
+static void pfce_free_hmac_key_slot(struct pfce_dev *pfce, u32 slot)
+{
+	guard(spinlock)(&pfce->lock);
+
+	__clear_bit(slot, pfce->hmac_key_slots);
 }
 
 /*
@@ -776,6 +871,86 @@ static int pfce_gcm_setauthsize(struct crypto_aead *tfm, unsigned int authsize)
 }
 
 /*
+ * Install an HMAC key. The engine holds these in a cache of its own, so this
+ * claims from that bank rather than the cipher one, and the load names the
+ * hash because the engine derives the padding from it.
+ *
+ * HMAC accepts a key of any length, but the engine takes at most one block.
+ * A longer key would have to be hashed down first, exactly as HMAC
+ * prescribes; rather than carry a second hash transform to do that, such a
+ * key is left to the fallback, which already handles it. The slot is released
+ * if one was held, so it is not tied up by a transform that will not offload.
+ */
+static int pfce_hmac_setkey(struct crypto_ahash *tfm, const u8 *key,
+			    unsigned int keylen)
+{
+	struct pfce_cipher_ctx *ctx = crypto_ahash_ctx(tfm);
+	struct pfce_dev *pfce = ctx->pfce;
+	bool claimed = false;
+	u32 slot;
+	int ret;
+
+	/* Keyed first, so a request can always be served. */
+	crypto_ahash_clear_flags(ctx->fallback_ahash, CRYPTO_TFM_REQ_MASK);
+	crypto_ahash_set_flags(ctx->fallback_ahash,
+			       crypto_ahash_get_flags(tfm) &
+			       CRYPTO_TFM_REQ_MASK);
+	ret = crypto_ahash_setkey(ctx->fallback_ahash, key, keylen);
+	if (ret)
+		return ret;
+
+	/*
+	 * Too long for the engine cache. The fallback is keyed, so the
+	 * transform works; it simply will not be offloaded.
+	 */
+	if (keylen > PFCE_HMAC_KEY_MAX) {
+		ctx->key_valid = false;
+		dev_dbg(pfce->dev, "HMAC key of %u bytes, using fallback\n",
+			keylen);
+		return 0;
+	}
+
+	/* As for a cipher: claim once, then re-key the slot in place. */
+	if (ctx->slot_owned) {
+		slot = ctx->key_slot;
+	} else {
+		slot = pfce_claim_hmac_key_slot(pfce);
+		if (slot >= PFCE_MAX_KEY_SLOTS) {
+			atomic64_inc(&pfce->stats.no_key_slot);
+			dev_dbg(pfce->dev,
+				"no free HMAC key slot, using fallback\n");
+			return 0;
+		}
+		claimed = true;
+	}
+
+	ret = pfce_msg_load_hmac_key(pfce->transport.se, slot, ctx->hash_algo,
+				     key, keylen);
+	if (ret) {
+		if (claimed)
+			pfce_free_hmac_key_slot(pfce, slot);
+		ctx->key_valid = false;
+		return ret;
+	}
+
+	/* Kept so the slot can be reloaded after a resume, as for a cipher. */
+	memcpy(ctx->key, key, keylen);
+	ctx->keylen = keylen;
+	ctx->key_slot = slot;
+
+	if (!ctx->slot_owned) {
+		ctx->slot_owned = true;
+
+		scoped_guard(mutex, &pfce->tfms_lock)
+			list_add_tail(&ctx->list, &pfce->tfms);
+	}
+
+	ctx->key_valid = true;
+
+	return 0;
+}
+
+/*
  * Describe the payload to the engine. A descriptor names one input and one
  * output buffer, so a scatterlist that does not map to a single segment is
  * copied through the per-slot bounce buffers instead.
@@ -911,14 +1086,25 @@ static void pfce_gcm_copy_out_tag(struct pfce_dev *pfce,
 				 req->assoclen + sr->cryptlen, sr->taglen, 1);
 }
 
+static void pfce_hmac_copy_out_digest(struct pfce_dev *pfce, struct pfce_sw_req *sr);
+
 /* Release the mappings a slot holds and return it to the ring. */
 static void pfce_release_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 {
 	if (sr->bounced) {
-		dma_sync_single_for_cpu(pfce->dev, sr->bounce_dst_dma,
-					sr->cryptlen, DMA_FROM_DEVICE);
-		scatterwalk_map_and_copy(sr->bounce_dst, sr->dst_sg, 0,
-					 sr->cryptlen, 1);
+		/*
+		 * A hash produces no ciphertext, so there is nothing to bring
+		 * back: its result goes to the digest buffer instead. Copying
+		 * here would write the bounce output over the caller's input,
+		 * which for a hash is the same list.
+		 */
+		if (!pfce_is_ahash(sr->chain_mode)) {
+			dma_sync_single_for_cpu(pfce->dev, sr->bounce_dst_dma,
+						sr->cryptlen, DMA_FROM_DEVICE);
+			scatterwalk_map_and_copy(sr->bounce_dst, sr->dst_sg, 0,
+						 sr->cryptlen, 1);
+		}
+
 		sr->bounced = false;
 	} else if (sr->inplace) {
 		/*
@@ -1018,7 +1204,12 @@ static bool pfce_stage_one(struct pfce_dev *pfce)
 		pfce->since_irq++;
 	}
 
-	if (pfce_is_aead(sr->chain_mode)) {
+	if (pfce_is_ahash(sr->chain_mode)) {
+		pfce_msg_hmac_pack(&pfce->transport.mu, true, sr->key_slot,
+				   sr->hash_algo, sr->src_dma, sr->cryptlen,
+				   sr->digest_dma, pfce->batch.slot, flag,
+				   sr->status_buf, sr->status_buf_dma);
+	} else if (pfce_is_aead(sr->chain_mode)) {
 		struct aead_request *req = sr->req;
 
 		pfce_msg_gcm_pack(&pfce->transport.mu, sr->encrypt,
@@ -1208,6 +1399,14 @@ static void pfce_reap(struct pfce_dev *pfce)
 		 */
 		if (!err && pfce_is_aead(sr->chain_mode) && sr->encrypt)
 			pfce_gcm_copy_out_tag(pfce, sr);
+
+		/*
+		 * Likewise the digest of a hash, which firmware leaves in the
+		 * staging buffer. Copied before the slot is released, for the
+		 * same reason.
+		 */
+		if (!err && pfce_is_ahash(sr->chain_mode))
+			pfce_hmac_copy_out_digest(pfce, sr);
 
 		mode = sr->chain_mode;
 		req = sr->req;
@@ -1591,6 +1790,88 @@ fallback_layout:
 	return 0;
 }
 
+/*
+ * Run a request on the software hash fallback. Synchronous like the other two,
+ * so the digest is in place by the time this returns.
+ */
+static int pfce_fallback_ahash_digest(struct ahash_request *req)
+{
+	struct crypto_ahash *tfm = crypto_ahash_reqtfm(req);
+	struct pfce_cipher_ctx *ctx = crypto_ahash_ctx(tfm);
+	struct pfce_ahash_req_ctx *rctx = ahash_request_ctx(req);
+
+	atomic64_inc(&ctx->pfce->stats.fallback[rctx->fb_reason]);
+
+	ahash_request_set_tfm(&rctx->fallback_req, ctx->fallback_ahash);
+	ahash_request_set_callback(&rctx->fallback_req, req->base.flags,
+				   NULL, NULL);
+	ahash_request_set_crypt(&rctx->fallback_req, req->src, req->result,
+				req->nbytes);
+
+	return crypto_ahash_digest(&rctx->fallback_req);
+}
+
+/*
+ * Copy the digest firmware produced into the caller's result buffer. The
+ * buffer is plain kernel memory rather than a scatterlist, so this is a
+ * straight copy once the staging buffer has been synced.
+ */
+static void pfce_hmac_copy_out_digest(struct pfce_dev *pfce,
+				      struct pfce_sw_req *sr)
+{
+	struct ahash_request *req = sr->req;
+
+	dma_sync_single_for_cpu(pfce->dev, sr->digest_dma, sr->digestlen,
+				DMA_FROM_DEVICE);
+	memcpy(req->result, sr->digest, sr->digestlen);
+}
+
+static int pfce_ahash_do_one_req(struct crypto_engine *engine, void *areq)
+{
+	struct ahash_request *req = ahash_request_cast(areq);
+	struct crypto_ahash *tfm = crypto_ahash_reqtfm(req);
+	struct pfce_ahash_req_ctx *rctx = ahash_request_ctx(req);
+	struct pfce_cipher_ctx *ctx = crypto_ahash_ctx(tfm);
+	struct pfce_dev *pfce = ctx->pfce;
+	struct pfce_sw_req *sr;
+	int ret;
+
+	if (rctx->use_fallback) {
+		pfce_finalize(engine, ctx->chain_mode, req,
+			      pfce_fallback_ahash_digest(req));
+		return 0;
+	}
+
+	sr = pfce_claim_slot(pfce, req, ctx->chain_mode, true, ctx->key_slot);
+	if (!sr)
+		return -ENOSPC;
+
+	sr->cryptlen = req->nbytes;
+	sr->hash_algo = ctx->hash_algo;
+	sr->digestlen = ctx->digestlen;
+
+	/*
+	 * A hash reads its input and writes its digest to a buffer of its own,
+	 * so there is no destination scatterlist. The mapping path wants one,
+	 * and naming the source for both directions would make it look like an
+	 * in-place request and map it bidirectionally, which is exactly right:
+	 * the engine only reads this list.
+	 */
+	sr->src_sg = req->src;
+	sr->dst_sg = req->src;
+
+	ret = pfce_map_request(pfce, sr);
+	if (ret) {
+		pfce_drop_slot(pfce, sr);
+		pfce_finalize(engine, ctx->chain_mode, req, ret);
+		return 0;
+	}
+
+	pfce_publish_slot(pfce, sr);
+
+	return 0;
+}
+
 static int pfce_skcipher_crypt(struct skcipher_request *req, bool encrypt)
 {
 	struct crypto_skcipher *tfm = crypto_skcipher_reqtfm(req);
@@ -1721,6 +2002,113 @@ static int pfce_aead_decrypt(struct aead_request *req)
 	return pfce_aead_crypt(req, false);
 }
 
+/*
+ * The engine computes a digest in one shot: it is given the whole message and
+ * returns the result, with no way to hand it a partial state or to read one
+ * back. A multi-part request therefore cannot be offloaded at all, and only
+ * the one-shot digest below goes to the engine; the staged entry points hand
+ * everything to the fallback.
+ *
+ * The algorithm still has to offer them, because the hash API requires the
+ * full set and a caller may use either style.
+ */
+static int pfce_ahash_init(struct ahash_request *req)
+{
+	struct crypto_ahash *tfm = crypto_ahash_reqtfm(req);
+	struct pfce_cipher_ctx *ctx = crypto_ahash_ctx(tfm);
+	struct pfce_ahash_req_ctx *rctx = ahash_request_ctx(req);
+
+	ahash_request_set_tfm(&rctx->fallback_req, ctx->fallback_ahash);
+	ahash_request_set_callback(&rctx->fallback_req, req->base.flags,
+				   req->base.complete, req->base.data);
+
+	return crypto_ahash_init(&rctx->fallback_req);
+}
+
+static int pfce_ahash_update(struct ahash_request *req)
+{
+	struct pfce_ahash_req_ctx *rctx = ahash_request_ctx(req);
+
+	ahash_request_set_crypt(&rctx->fallback_req, req->src, NULL,
+				req->nbytes);
+
+	return crypto_ahash_update(&rctx->fallback_req);
+}
+
+static int pfce_ahash_final(struct ahash_request *req)
+{
+	struct pfce_ahash_req_ctx *rctx = ahash_request_ctx(req);
+
+	ahash_request_set_crypt(&rctx->fallback_req, NULL, req->result, 0);
+
+	return crypto_ahash_final(&rctx->fallback_req);
+}
+
+static int pfce_ahash_finup(struct ahash_request *req)
+{
+	struct pfce_ahash_req_ctx *rctx = ahash_request_ctx(req);
+
+	ahash_request_set_crypt(&rctx->fallback_req, req->src, req->result,
+				req->nbytes);
+
+	return crypto_ahash_finup(&rctx->fallback_req);
+}
+
+static int pfce_ahash_export(struct ahash_request *req, void *out)
+{
+	struct pfce_ahash_req_ctx *rctx = ahash_request_ctx(req);
+
+	return crypto_ahash_export(&rctx->fallback_req, out);
+}
+
+static int pfce_ahash_import(struct ahash_request *req, const void *in)
+{
+	struct crypto_ahash *tfm = crypto_ahash_reqtfm(req);
+	struct pfce_cipher_ctx *ctx = crypto_ahash_ctx(tfm);
+	struct pfce_ahash_req_ctx *rctx = ahash_request_ctx(req);
+
+	ahash_request_set_tfm(&rctx->fallback_req, ctx->fallback_ahash);
+	ahash_request_set_callback(&rctx->fallback_req, req->base.flags,
+				   req->base.complete, req->base.data);
+
+	return crypto_ahash_import(&rctx->fallback_req, in);
+}
+
+static int pfce_ahash_digest(struct ahash_request *req)
+{
+	struct crypto_ahash *tfm = crypto_ahash_reqtfm(req);
+	struct pfce_cipher_ctx *ctx = crypto_ahash_ctx(tfm);
+	struct pfce_ahash_req_ctx *rctx = ahash_request_ctx(req);
+	int ret;
+
+	/*
+	 * Gated as the ciphers are, less the block alignment: a hash takes a
+	 * message of any length, and the engine pads it itself. An empty
+	 * message is still left to the fallback, since a descriptor declaring
+	 * a zero-length payload is not something firmware is specified to
+	 * accept.
+	 */
+	rctx->use_fallback = true;
+	if (!ctx->key_valid)
+		rctx->fb_reason = PFCE_FB_NO_KEY;
+	else if (!req->nbytes)
+		rctx->fb_reason = PFCE_FB_UNALIGNED;
+	else if (req->nbytes > PFCE_MAX_BUFFER_SIZE)
+		rctx->fb_reason = PFCE_FB_TOO_BIG;
+	else
+		rctx->use_fallback = false;
+
+	ret = crypto_transfer_hash_request_to_engine(ctx->pfce->engine, req);
+
+	/* Stopped across a suspend, exactly as for the ciphers. */
+	if (ret == -ESHUTDOWN) {
+		rctx->fb_reason = PFCE_FB_STOPPED;
+		return pfce_fallback_ahash_digest(req);
+	}
+
+	return ret;
+}
+
 static int pfce_cra_init(struct crypto_skcipher *tfm)
 {
 	struct skcipher_alg *alg = crypto_skcipher_alg(tfm);
@@ -1829,6 +2217,32 @@ static void pfce_erase_key_slot(struct pfce_dev *pfce, u32 slot)
 	pfce_retry_dirty_slots(pfce);
 }
 
+/*
+ * Erase an HMAC key slot and give it back. Like the cipher one, the slot is
+ * retired by loading zeros over it, because firmware offers no delete.
+ *
+ * A failure here only loses the slot: it stays marked busy, so it is not
+ * handed out again with a key still in it. There is no dirty set to retry
+ * from, because a retry would need the hash the key was loaded under and no
+ * transform owns the slot any more.
+ */
+static void pfce_erase_hmac_key_slot(struct pfce_dev *pfce, u32 slot,
+				     u32 hash_algo)
+{
+	u8 zeros[PFCE_HMAC_KEY_MAX] = {};
+	int ret;
+
+	ret = pfce_msg_load_hmac_key(pfce->transport.se, slot, hash_algo,
+				     zeros, sizeof(zeros));
+	if (ret) {
+		dev_err(pfce->dev, "failed to erase HMAC key slot %u: %d\n",
+			slot, ret);
+		return;
+	}
+
+	pfce_free_hmac_key_slot(pfce, slot);
+}
+
 static int pfce_aead_cra_init(struct crypto_aead *tfm)
 {
 	struct aead_alg *alg = crypto_aead_alg(tfm);
@@ -1875,7 +2289,11 @@ static void pfce_release_key(struct pfce_cipher_ctx *ctx)
 		scoped_guard(mutex, &ctx->pfce->tfms_lock)
 			list_del(&ctx->list);
 
-		pfce_erase_key_slot(ctx->pfce, ctx->key_slot);
+		if (pfce_is_ahash(ctx->chain_mode))
+			pfce_erase_hmac_key_slot(ctx->pfce, ctx->key_slot,
+						 ctx->hash_algo);
+		else
+			pfce_erase_key_slot(ctx->pfce, ctx->key_slot);
 	}
 
 	memzero_explicit(ctx->key, sizeof(ctx->key));
@@ -1897,6 +2315,61 @@ static void pfce_aead_cra_exit(struct crypto_aead *tfm)
 	crypto_free_aead(ctx->fallback_aead);
 }
 
+static int pfce_ahash_cra_init(struct crypto_ahash *tfm)
+{
+	struct pfce_cipher_ctx *ctx = crypto_ahash_ctx(tfm);
+	struct ahash_alg *alg = crypto_ahash_alg(tfm);
+	const char *name = crypto_tfm_alg_name(crypto_ahash_tfm(tfm));
+	struct pfce_skcipher_alg *p_alg;
+	struct ahash_engine_alg *ealg;
+
+	ealg = container_of(alg, struct ahash_engine_alg, base);
+	p_alg = container_of(ealg, struct pfce_skcipher_alg, ahash);
+	ctx->pfce = p_alg->pfce;
+	ctx->chain_mode = p_alg->chain_mode;
+	ctx->digestlen = crypto_ahash_digestsize(tfm);
+
+	/*
+	 * Which digest the engine should compute. Derived from the length
+	 * rather than the name, because the length is what the algorithm
+	 * already declares and the three the engine supports are distinct in
+	 * it.
+	 */
+	switch (ctx->digestlen) {
+	case SHA256_DIGEST_SIZE:
+		ctx->hash_algo = PFCE_HASH_SHA256;
+		break;
+	case SHA384_DIGEST_SIZE:
+		ctx->hash_algo = PFCE_HASH_SHA384;
+		break;
+	case SHA512_DIGEST_SIZE:
+		ctx->hash_algo = PFCE_HASH_SHA512;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	ctx->fallback_ahash = crypto_alloc_ahash(name, 0, CRYPTO_ALG_ASYNC |
+						 CRYPTO_ALG_NEED_FALLBACK);
+	if (IS_ERR(ctx->fallback_ahash))
+		return dev_err_probe(ctx->pfce->dev,
+				     PTR_ERR(ctx->fallback_ahash),
+				     "failed to allocate %s fallback\n", name);
+
+	crypto_ahash_set_reqsize(tfm, sizeof(struct pfce_ahash_req_ctx) +
+				 crypto_ahash_reqsize(ctx->fallback_ahash));
+
+	return 0;
+}
+
+static void pfce_ahash_cra_exit(struct crypto_ahash *tfm)
+{
+	struct pfce_cipher_ctx *ctx = crypto_ahash_ctx(tfm);
+
+	pfce_release_key(ctx);
+	crypto_free_ahash(ctx->fallback_ahash);
+}
+
 /*
  * Algorithms this driver can offer. Only what distinguishes one entry from
  * another is spelled out here; everything the entries share is filled in by
@@ -1915,6 +2388,11 @@ static void pfce_aead_cra_exit(struct crypto_aead *tfm)
  * GCM is the one AEAD entry, so it names no keysizes: an AEAD declares what it
  * accepts through its setkey rather than in the algorithm. It is a stream mode
  * as well, hence the block size of one.
+ *
+ * The HMAC entries are hashes, and declare the block size of the hash they are
+ * built on rather than an AES one, because that is what the API reports to a
+ * caller staging a message. They differ only in the digest they produce, which
+ * is also what selects the hash in the descriptor.
  */
 static struct pfce_skcipher_alg pfce_driver_algs[] = {
 	{
@@ -1965,6 +2443,48 @@ static struct pfce_skcipher_alg pfce_driver_algs[] = {
 			.maxauthsize = AES_BLOCK_SIZE,
 		},
 		.chain_mode = PFCE_AES_CHAIN_GCM,
+	},
+	{
+		.ahash.base = {
+			.halg = {
+				.base = {
+					.cra_name = "hmac(sha256)",
+					.cra_driver_name = "hmac-sha256-pfce",
+					.cra_blocksize = SHA256_BLOCK_SIZE,
+				},
+				.digestsize = SHA256_DIGEST_SIZE,
+				.statesize = sizeof(struct sha256_state),
+			},
+		},
+		.chain_mode = PFCE_AES_CHAIN_HMAC,
+	},
+	{
+		.ahash.base = {
+			.halg = {
+				.base = {
+					.cra_name = "hmac(sha384)",
+					.cra_driver_name = "hmac-sha384-pfce",
+					.cra_blocksize = SHA512_BLOCK_SIZE,
+				},
+				.digestsize = SHA384_DIGEST_SIZE,
+				.statesize = sizeof(struct sha512_state),
+			},
+		},
+		.chain_mode = PFCE_AES_CHAIN_HMAC,
+	},
+	{
+		.ahash.base = {
+			.halg = {
+				.base = {
+					.cra_name = "hmac(sha512)",
+					.cra_driver_name = "hmac-sha512-pfce",
+					.cra_blocksize = SHA512_BLOCK_SIZE,
+				},
+				.digestsize = SHA512_DIGEST_SIZE,
+				.statesize = sizeof(struct sha512_state),
+			},
+		},
+		.chain_mode = PFCE_AES_CHAIN_HMAC,
 	},
 };
 
@@ -2017,6 +2537,32 @@ static void pfce_aead_alg_init(struct pfce_skcipher_alg *t_alg)
 	alg->exit = pfce_aead_cra_exit;
 
 	t_alg->aead.op.do_one_request = pfce_aead_do_one_req;
+}
+
+/* The same, for a hash entry. */
+static void pfce_ahash_alg_init(struct pfce_skcipher_alg *t_alg)
+{
+	struct ahash_alg *alg = &t_alg->ahash.base;
+	struct crypto_alg *base = &alg->halg.base;
+
+	base->cra_module = THIS_MODULE;
+	base->cra_priority = PFCE_CRYPT_PRIORITY;
+	base->cra_ctxsize = sizeof(struct pfce_cipher_ctx);
+	base->cra_flags |= CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK;
+
+	alg->init_tfm = pfce_ahash_cra_init;
+	alg->exit_tfm = pfce_ahash_cra_exit;
+
+	alg->init = pfce_ahash_init;
+	alg->update = pfce_ahash_update;
+	alg->final = pfce_ahash_final;
+	alg->finup = pfce_ahash_finup;
+	alg->digest = pfce_ahash_digest;
+	alg->export = pfce_ahash_export;
+	alg->import = pfce_ahash_import;
+	alg->setkey = pfce_hmac_setkey;
+
+	t_alg->ahash.op.do_one_request = pfce_ahash_do_one_req;
 }
 
 /*
@@ -2247,6 +2793,16 @@ static int pfce_alloc_sw_ring(struct pfce_dev *pfce)
 					      &sr->tag_dma, GFP_KERNEL);
 		if (!sr->tag)
 			return -ENOMEM;
+
+		/*
+		 * Digest buffer of an HMAC request. Sized for the largest
+		 * digest the engine can produce, so one allocation serves
+		 * every hash it supports.
+		 */
+		sr->digest = dmam_alloc_coherent(pfce->dev, SHA512_DIGEST_SIZE,
+						 &sr->digest_dma, GFP_KERNEL);
+		if (!sr->digest)
+			return -ENOMEM;
 	}
 
 	return 0;
@@ -2363,7 +2919,9 @@ static void pfce_unregister_algs(void)
 		if (!t_alg->registered)
 			continue;
 
-		if (pfce_is_aead(t_alg->chain_mode))
+		if (pfce_is_ahash(t_alg->chain_mode))
+			crypto_engine_unregister_ahash(&t_alg->ahash);
+		else if (pfce_is_aead(t_alg->chain_mode))
 			crypto_engine_unregister_aead(&t_alg->aead);
 		else
 			crypto_engine_unregister_skcipher(&t_alg->skcipher);
@@ -2392,7 +2950,11 @@ static int pfce_register_algs(struct pfce_dev *pfce)
 
 		t_alg->pfce = pfce;
 
-		if (pfce_is_aead(t_alg->chain_mode)) {
+		if (pfce_is_ahash(t_alg->chain_mode)) {
+			pfce_ahash_alg_init(t_alg);
+			name = t_alg->ahash.base.halg.base.cra_driver_name;
+			ret = crypto_engine_register_ahash(&t_alg->ahash);
+		} else if (pfce_is_aead(t_alg->chain_mode)) {
 			pfce_aead_alg_init(t_alg);
 			name = t_alg->aead.base.base.cra_driver_name;
 			ret = crypto_engine_register_aead(&t_alg->aead);
@@ -2627,9 +3189,16 @@ static int pfce_resume(struct device *dev)
 		 */
 		scoped_guard(mutex, &pfce->tfms_lock) {
 			list_for_each_entry(ctx, &pfce->tfms, list) {
-				ret = pfce_msg_load_key(pfce->transport.se,
-							ctx->key_slot, ctx->key,
-							ctx->keylen);
+				if (pfce_is_ahash(ctx->chain_mode))
+					ret = pfce_msg_load_hmac_key(pfce->transport.se,
+								     ctx->key_slot,
+								     ctx->hash_algo,
+								     ctx->key,
+								     ctx->keylen);
+				else
+					ret = pfce_msg_load_key(pfce->transport.se,
+								ctx->key_slot, ctx->key,
+								ctx->keylen);
 
 				/*
 				 * Set either way: a transform downgraded by an earlier
@@ -2641,7 +3210,8 @@ static int pfce_resume(struct device *dev)
 				ctx->key_valid = !ret;
 
 				if (ret)
-					dev_err(dev, "failed to restore key slot %u: %d\n",
+					dev_err(dev,
+						"failed to restore key slot %u: %d\n",
 						ctx->key_slot, ret);
 			}
 		}

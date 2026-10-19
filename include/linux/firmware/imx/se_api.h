@@ -55,6 +55,23 @@ struct pfce_fw_info {
 };
 
 /*
+ * Hash algorithm selector. Used both to name the algorithm an HMAC key
+ * belongs to when it is loaded, and in the flag word of a request to say
+ * which digest to compute.
+ */
+#define PFCE_HASH_NONE			0U
+#define PFCE_HASH_SHA256		1U
+#define PFCE_HASH_SHA384		2U
+#define PFCE_HASH_SHA512		3U
+
+/*
+ * Longest HMAC key the engine takes, in bytes: the block size of the largest
+ * hash it supports. A longer key is hashed down before being loaded, which is
+ * what HMAC prescribes anyway.
+ */
+#define PFCE_HMAC_KEY_MAX		0x80
+
+/*
  * Control messages of the PFCE crypto service. The handle is the one
  * imx_get_se_data_info() returns for the interface that service runs on.
  */
@@ -63,6 +80,8 @@ void pfce_msg_service_close(void *se_data);
 int pfce_msg_get_info(void *se_data, struct pfce_fw_info *info);
 int pfce_msg_load_key(void *se_data, u32 keyslot, const u8 *key,
 		      unsigned int keylen);
+int pfce_msg_load_hmac_key(void *se_data, u32 keyslot, u32 hash_algo,
+			   const u8 *key, unsigned int keylen);
 int pfce_msg_push(void *se_data, u8 mask, u32 *last_id);
 
 #endif /* CONFIG_CRYPTO_DEV_PFCE */

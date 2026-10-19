@@ -9,6 +9,7 @@
  * Copyright 2026 NXP
  */
 
+#include <linux/build_bug.h>
 #include <linux/errno.h>
 #include <linux/export.h>
 #include <linux/slab.h>
@@ -27,6 +28,32 @@ struct pfce_load_key_req {
 	u8 rfu[2];
 	u32 key[PFCE_MSG_MAX_WORD - 2U];
 } __packed;
+
+/*
+ * Load-key request of the HMAC cache. Same shape as the AES one, except that
+ * the second byte names the hash algorithm the key belongs to rather than
+ * giving a length, and the key area is long enough for the block size of the
+ * largest hash supported.
+ *
+ * The key area is wider than the longest key the engine accepts, so that the
+ * request is exactly the length the protocol declares; the tail is sent as
+ * zeros.
+ */
+struct pfce_load_hmac_key_req {
+	struct se_msg_hdr hdr;
+	u8 keyslot;
+	u8 hash_algo;
+	u8 rfu[2];
+	u32 key[PFCE_LOAD_HMAC_KEY_KEY_WORDS];
+	u32 crc;
+} __packed;
+
+static_assert(sizeof(struct pfce_load_hmac_key_req) ==
+	      PFCE_LOAD_HMAC_KEY_REQ_SZ,
+	      "PFCE HMAC load-key request must match the declared size");
+static_assert(PFCE_HMAC_KEY_MAX <=
+	      PFCE_LOAD_HMAC_KEY_KEY_WORDS * sizeof(u32),
+	      "PFCE HMAC key area must hold the longest key accepted");
 
 /*
  * Exchange one message. The response status is reported separately from the
@@ -237,6 +264,65 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(pfce_msg_load_key);
+
+/**
+ * pfce_msg_load_hmac_key - install an HMAC key in an engine key slot
+ * @se_data: handle for the secure-enclave interface to exchange messages on
+ * @keyslot: slot to load into
+ * @hash_algo: hash the key belongs to, one of PFCE_HASH_*
+ * @key: key material
+ * @keylen: length of @key in bytes
+ *
+ * The HMAC key cache is separate from the AES one and is indexed by its own
+ * slot numbers. The engine derives the inner and outer padding from
+ * @hash_algo, so a key is bound to one hash and has to be reloaded to be used
+ * with another.
+ *
+ * May sleep. Returns 0 on success or a negative errno.
+ */
+int pfce_msg_load_hmac_key(void *se_data, u32 keyslot, u32 hash_algo,
+			   const u8 *key, unsigned int keylen)
+{
+	struct se_if_priv *priv = se_data;
+	struct pfce_load_hmac_key_req req = {};
+	int ret;
+
+	if (!priv)
+		return -EINVAL;
+
+	if (keylen > PFCE_HMAC_KEY_MAX)
+		return -EINVAL;
+
+	struct se_api_msg *rx_msg __free(kfree) = kzalloc(PFCE_LOAD_HMAC_KEY_RSP_SZ,
+							  GFP_KERNEL);
+	if (!rx_msg)
+		return -ENOMEM;
+
+	se_fill_cmd_msg_hdr(priv, &req.hdr, PFCE_LOAD_HMAC_KEY_REQ,
+			    PFCE_LOAD_HMAC_KEY_REQ_SZ, true);
+	req.keyslot = keyslot;
+	req.hash_algo = hash_algo;
+	memcpy(req.key, key, keylen);
+
+	/* The checksum occupies the last word of the request. */
+	req.crc = se_add_msg_crc((u32 *)&req, PFCE_LOAD_HMAC_KEY_REQ_SZ);
+
+	ret = pfce_msg_send_rcv(priv, &req, PFCE_LOAD_HMAC_KEY_REQ_SZ, rx_msg,
+				PFCE_LOAD_HMAC_KEY_RSP_SZ);
+	if (ret)
+		goto out;
+
+	ret = se_val_rsp_hdr_n_status(priv, rx_msg, PFCE_LOAD_HMAC_KEY_REQ,
+				      PFCE_LOAD_HMAC_KEY_RSP_SZ, true);
+	if (ret)
+		dev_err(priv->dev, "failed to load HMAC key: status 0x%x\n", ret);
+
+out:
+	memzero_explicit(&req, sizeof(req));
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pfce_msg_load_hmac_key);
 
 /**
  * pfce_msg_push - hand the packed descriptors to the engine

@@ -171,6 +171,55 @@ void pfce_msg_gcm_pack(struct pfce_mu_ctx *ctx, bool encrypt, u8 keyslot,
 }
 
 /**
+ * pfce_msg_hmac_pack - build one HMAC descriptor in the MU buffer
+ * @ctx: transport context
+ * @generate: true to produce a digest, false to verify one
+ * @keyslot: slot in the HMAC key cache to use
+ * @hash_algo: hash to compute, one of PFCE_HASH_*
+ * @src: DMA address of the input buffer
+ * @len: payload length in bytes
+ * @digest: DMA address of the digest
+ * @slot: packing slot to write the descriptor into
+ * @flag: descriptor flag bits, see PFCE_FLAG_*
+ * @status_buf: per-request status buffer
+ * @status_buf_dma: DMA address of @status_buf
+ *
+ * The descriptor is a prefix of the cipher ones: the first six words are laid
+ * out alike, and it stops after the input address because an HMAC request
+ * produces only a digest. @digest is where firmware writes the result of a
+ * generate, and where it reads the expected value for a verify.
+ *
+ * The hash is selected through the same field of the flag word that the cipher
+ * modes leave at zero, so @hash_algo is folded in alongside @flag rather than
+ * occupying a word of its own.
+ *
+ * Only writes the descriptor; the caller submits it with pfce_msg_push(). The
+ * status buffer is preset to success because firmware writes it only when the
+ * request fails, which for a verify includes a digest that does not match.
+ */
+void pfce_msg_hmac_pack(struct pfce_mu_ctx *ctx, bool generate, u8 keyslot,
+			u32 hash_algo, dma_addr_t src, u32 len,
+			dma_addr_t digest, u32 slot, u8 flag,
+			struct pfce_status_buf *status_buf,
+			dma_addr_t status_buf_dma)
+{
+	void __iomem *desc = ctx->msg_buf + slot * PFCE_SLOT_SIZE;
+	u8 cmd = generate ? PFCE_HMAC_GEN : PFCE_HMAC_VRFY;
+
+	memset(status_buf, 0, sizeof(*status_buf));
+	status_buf->status_code = PFCE_PACK_MSG_STATUS_SUCCESS;
+
+	iowrite32(PFCE_VERSION | (PFCE_HMAC_SZ >> 2) << 8 | cmd << 16 |
+		  PFCE_TAG << 24, desc);
+	iowrite32(status_buf_dma, desc + 0x04);
+	iowrite32((u32)keyslot << PFCE_KEY_SLOT_SHIFT |
+		  hash_algo << PFCE_HASH_ALGO_SHIFT | flag, desc + 0x08);
+	iowrite32(digest, desc + 0x0c);
+	iowrite32(len, desc + 0x10);
+	iowrite32(src, desc + 0x14);
+}
+
+/**
  * pfce_msg_set_irq - ask an already-staged descriptor for a doorbell
  * @ctx: transport context
  * @slot: packing slot holding the descriptor
