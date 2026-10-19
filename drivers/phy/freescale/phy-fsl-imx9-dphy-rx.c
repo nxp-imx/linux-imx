@@ -383,27 +383,26 @@ static int dw_dphy_power_on(struct phy *phy)
 	csis_write(priv, CSIS_DPHY_SHUTDOWNZ, 0x0, 0);
 
 	val = csis_read(priv, CSIS_DPHY_TEST_CTRL0, 0);
-	val &= ~PHY_TESTCLR;
+	val |= PHY_TESTCLR;
 	csis_write(priv, CSIS_DPHY_TEST_CTRL0, val, 0);
 
 	/* For combo-phy we also need to do the same for DSI phy */
 	if (priv->dsi_regmap) {
 		val = dsi_read(priv, DSI_DPHY_TEST_CTRL0);
-		val &= ~PHY_TESTCLR;
+		val |= PHY_TESTCLR;
 		dsi_write(priv, DSI_DPHY_TEST_CTRL0, val);
 	}
 
 	/* Wait for at least 15ns */
 	ndelay(15);
 
-	/* Set testclr=1'b1 */
 	val = csis_read(priv, CSIS_DPHY_TEST_CTRL0, 0);
-	val |= PHY_TESTCLR;
+	val &= ~PHY_TESTCLR;
 	csis_write(priv, CSIS_DPHY_TEST_CTRL0, val, 0);
 
 	if (priv->dsi_regmap) {
 		val = dsi_read(priv, DSI_DPHY_TEST_CTRL0);
-		val |= PHY_TESTCLR;
+		val &= ~PHY_TESTCLR;
 		dsi_write(priv, DSI_DPHY_TEST_CTRL0, val);
 	}
 
