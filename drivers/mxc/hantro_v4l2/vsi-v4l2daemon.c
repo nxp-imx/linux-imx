@@ -138,7 +138,7 @@ int vsi_clear_daemonmsg(int instid)
 	idr_for_each_entry(cmdarray, obj, id) {
 		if (obj) {
 			msg = (struct vsi_v4l2_msg *)obj;
-			if (msg->inst_id == instid) {
+			if (CTX_ARRAY_ID(msg->inst_id) == instid) {
 				v4l2_klog(LOGLVL_WARNING, "clear unused cmd %x:%lld:%d", instid, msg->seq_id, msg->cmd_id);
 				idr_remove(cmdarray, id);
 				kfree(obj);
@@ -151,7 +151,7 @@ int vsi_clear_daemonmsg(int instid)
 	idr_for_each_entry(retarray, obj, id) {
 		if (obj) {
 			msg = (struct vsi_v4l2_msg *)obj;
-			if (msg->inst_id == instid) {
+			if (CTX_ARRAY_ID(msg->inst_id) == instid) {
 				v4l2_klog(LOGLVL_WARNING, "clear unused msg %x:%lld:%d", instid, msg->seq_id, msg->cmd_id);
 				idr_remove(retarray, id);
 				kfree(obj);
