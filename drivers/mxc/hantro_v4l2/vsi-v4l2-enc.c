@@ -368,9 +368,11 @@ static int vsi_enc_streamoff(
 	mutex_unlock(&ctx->ctxlock);
 
 	if (binput)
-		ret = wait_event_interruptible(ctx->capoffdone_queue, vsi_checkctx_outputoffdone(ctx));
+		ret = !vsi_wait_event_daemon(ctx->capoffdone_queue, vsi_checkctx_outputoffdone(ctx),
+				DAEMON_STRMOFF_INTERVAL);
 	else
-		ret = wait_event_interruptible(ctx->capoffdone_queue, vsi_checkctx_capoffdone(ctx));
+		ret = !vsi_wait_event_daemon(ctx->capoffdone_queue, vsi_checkctx_capoffdone(ctx),
+				DAEMON_STRMOFF_INTERVAL);
 	if (ret != 0)
 		v4l2_klog(LOGLVL_WARNING, "%llx binput:%d, enc wait strmoff done fail\n",
 			  ctx->ctxid, binput);

@@ -393,11 +393,11 @@ void wakeup_ctxqueues(void)
 	idr_for_each_entry(&vsi_inst_array, ctx, id) {
 		if (ctx) {
 			vsi_set_ctx_error(ctx, DAEMON_ERR_DAEMON_MISSING);
-			wake_up_interruptible_all(&ctx->input_que.done_wq);
-			wake_up_interruptible_all(&ctx->output_que.done_wq);
-			wake_up_interruptible_all(&ctx->retbuf_queue);
-			wake_up_interruptible_all(&ctx->capoffdone_queue);
-			wake_up_interruptible_all(&ctx->fh.wait);
+			wake_up_all(&ctx->input_que.done_wq);
+			wake_up_all(&ctx->output_que.done_wq);
+			wake_up_all(&ctx->retbuf_queue);
+			wake_up_all(&ctx->capoffdone_queue);
+			wake_up_all(&ctx->fh.wait);
 		}
 	}
 }
@@ -466,8 +466,8 @@ int vsi_v4l2_reset_ctx(struct vsi_v4l2_ctx *ctx)
 		ctx->reschange_cnt = 0;
 		vsi_set_ctx_error(ctx, 0);
 		if (isdecoder(ctx)) {
-			wake_up_interruptible_all(&ctx->retbuf_queue);
-			wake_up_interruptible_all(&ctx->capoffdone_queue);
+			wake_up_all(&ctx->retbuf_queue);
+			wake_up_all(&ctx->capoffdone_queue);
 		}
 	}
 	return ret;
@@ -547,11 +547,11 @@ int vsi_v4l2_handleerror(unsigned long ctxid, int error)
 		vsi_v4l2_sendeos(ctx);
 	} else {
 		vsi_set_ctx_error(ctx, error > 0 ? -error:error);
-		wake_up_interruptible_all(&ctx->retbuf_queue);
-		wake_up_interruptible_all(&ctx->capoffdone_queue);
-		wake_up_interruptible_all(&ctx->input_que.done_wq);
-		wake_up_interruptible_all(&ctx->output_que.done_wq);
-		wake_up_interruptible_all(&ctx->fh.wait);
+		wake_up_all(&ctx->retbuf_queue);
+		wake_up_all(&ctx->capoffdone_queue);
+		wake_up_all(&ctx->input_que.done_wq);
+		wake_up_all(&ctx->output_que.done_wq);
+		wake_up_all(&ctx->fh.wait);
 	}
 	put_ctx(ctx);
 	return 0;
@@ -716,7 +716,7 @@ int vsi_v4l2_handle_streamoffdone(struct vsi_v4l2_msg *pmsg)
 		set_bit(CTX_FLAG_CAPTUREOFFDONE, &ctx->flag);
 	else
 		set_bit(CTX_FLAG_OUTPUTOFFDONE, &ctx->flag);
-	wake_up_interruptible_all(&ctx->capoffdone_queue);
+	wake_up_all(&ctx->capoffdone_queue);
 	v4l2_klog(LOGLVL_FLOW, "%lx got cap streamoff done", ctxid);
 	put_ctx(ctx);
 	return 0;
@@ -945,7 +945,7 @@ int vsi_v4l2_bufferdone(struct vsi_v4l2_msg *pmsg)
 		mutex_unlock(&ctx->ctxlock);
 	}
 	if (ctx->queued_srcnum == 0)
-		wake_up_interruptible_all(&ctx->retbuf_queue);
+		wake_up_all(&ctx->retbuf_queue);
 out:
 	put_ctx(ctx);
 	return ret;

@@ -505,8 +505,9 @@ static int vsi_dec_streamoff(
 		if (!(test_bit(CTX_FLAG_ENDOFSTRM_BIT, &ctx->flag))) {
 			//here we need to wait all OUTPUT buffer returned
 			mutex_unlock(&ctx->ctxlock);
-			if (wait_event_interruptible(ctx->retbuf_queue,
-				vsi_dec_checkctx_srcbuf(ctx) != 0))
+			if (!vsi_wait_event_daemon(ctx->retbuf_queue,
+						   vsi_dec_checkctx_srcbuf(ctx) != 0,
+						   DAEMON_STRMOFF_INTERVAL))
 				v4l2_klog(LOGLVL_WARNING, "%llx wait output buffer return timeout\n", ctx->ctxid);
 			mutex_lock(&ctx->ctxlock);
 		}
@@ -520,8 +521,9 @@ static int vsi_dec_streamoff(
 		}
 	} else {
 		mutex_unlock(&ctx->ctxlock);
-		if (wait_event_interruptible(ctx->capoffdone_queue,
-			vsi_checkctx_capoffdone(ctx) != 0))
+		if (!vsi_wait_event_daemon(ctx->capoffdone_queue,
+					   vsi_checkctx_capoffdone(ctx) != 0,
+					   DAEMON_STRMOFF_INTERVAL))
 			v4l2_klog(LOGLVL_WARNING, "%llx wait capture streamoff done timeout\n", ctx->ctxid);
 		mutex_lock(&ctx->ctxlock);
 		ctx->buffed_capnum = 0;
@@ -772,7 +774,8 @@ static int vsi_dec_start_cmd(struct vsi_v4l2_ctx *ctx)
 	if (ret < 0)
 		return -EFAULT;
 	mutex_unlock(&ctx->ctxlock);
-	if (wait_event_interruptible(ctx->capoffdone_queue, vsi_checkctx_capoffdone(ctx) != 0))
+	if (!vsi_wait_event_daemon(ctx->capoffdone_queue, vsi_checkctx_capoffdone(ctx) != 0,
+				   DAEMON_STRMOFF_INTERVAL))
 		v4l2_klog(LOGLVL_WARNING, "%llx wait capture streamoff done timeout\n", ctx->ctxid);
 	mutex_lock(&ctx->ctxlock);
 

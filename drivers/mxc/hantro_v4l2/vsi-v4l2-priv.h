@@ -27,11 +27,56 @@
 #include <linux/imx_vpu.h>
 #include <linux/imx_memory_usage.h>
 #include <linux/kref.h>
+#include <linux/sched.h>
+#include <linux/wait.h>
 #include "vsi-v4l2.h"
 
 #define CTX_SEQID_UPLIMT 0x7FFFFFFF
 #define CTX_ARRAY_ID(ctxid)	((ctxid) & 0xFFFFFFFF)
 #define CTX_SEQ_ID(ctxid)	((ctxid) >> 32)
+
+/*
+ * Signals must not abort these waits: the driver reports an interrupted wait
+ * as a daemon failure. Freezing must still work, or suspend would stall on
+ * these waits; FREEZABLE_UNSAFE because every caller sleeps holding a mutex.
+ */
+#define __vsi_wait_event_freezable_timeout(wq_head, condition, timeout)	\
+	___wait_event(wq_head, ___wait_cond_timeout(condition),		\
+		      (TASK_UNINTERRUPTIBLE | TASK_FREEZABLE_UNSAFE), 0,	\
+		      timeout, __ret = schedule_timeout(__ret))
+
+#define vsi_wait_event_freezable_timeout(wq_head, condition, timeout)	\
+({									\
+	long __ret = (timeout);					\
+	might_sleep();							\
+	if (!___wait_cond_timeout(condition))				\
+		__ret = __vsi_wait_event_freezable_timeout(wq_head,	\
+						condition, (timeout));	\
+	__ret;								\
+})
+
+/*
+ * jiffies keep running while a task is frozen, so a suspend/resume cycle can
+ * eat a whole timeout by itself. Re-arm it so that only a real stall times out.
+ */
+#define DAEMON_WAIT_RETRY		3
+
+#define vsi_wait_event_daemon(wq_head, condition, interval)		\
+({									\
+	long __rc;							\
+	int __round = 0;						\
+									\
+	do {								\
+		__rc = vsi_wait_event_freezable_timeout(wq_head,	\
+						condition, (interval));	\
+	} while (!__rc && ++__round < DAEMON_WAIT_RETRY);		\
+	__rc;								\
+})
+
+#define DAEMON_CMD_INTERVAL		msecs_to_jiffies(500)
+#define DAEMON_STRMOFF_INTERVAL		msecs_to_jiffies(2000)
+#define DAEMON_APP_TIMEOUT		msecs_to_jiffies(10000)
+#define DAEMON_POLL_INTERVAL		msecs_to_jiffies(100)
 
 #define MIN_FRAME_4ENC	1
 
