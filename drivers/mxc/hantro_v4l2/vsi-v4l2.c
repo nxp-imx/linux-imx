@@ -281,8 +281,7 @@ static struct vsi_v4l2_ctx *get_ctx(unsigned long ctxid)
 	unsigned long seq = CTX_SEQ_ID(ctxid);
 	struct vsi_v4l2_ctx *ctx;
 
-	if (mutex_lock_interruptible(&vsi_ctx_array_lock))
-		return NULL;
+	mutex_lock(&vsi_ctx_array_lock);
 
 	ctx = (struct vsi_v4l2_ctx *)idr_find(&vsi_inst_array, id);
 	if (ctx && (CTX_SEQ_ID(ctx->ctxid) == seq))
@@ -344,8 +343,7 @@ static void release_ctx(struct vsi_v4l2_ctx *ctx, int notifydaemon, struct file 
 
 void vsi_remove_ctx(struct vsi_v4l2_ctx *ctx)
 {
-	if (mutex_lock_interruptible(&vsi_ctx_array_lock))
-		return;
+	mutex_lock(&vsi_ctx_array_lock);
 	idr_remove(&vsi_inst_array, CTX_ARRAY_ID(ctx->ctxid));
 	mutex_unlock(&vsi_ctx_array_lock);
 }
@@ -356,10 +354,7 @@ struct vsi_v4l2_ctx *vsi_create_ctx(void)
 
 	if (!ctx)
 		return NULL;
-	if (mutex_lock_interruptible(&vsi_ctx_array_lock)) {
-		kfree(ctx);
-		return NULL;
-	}
+	mutex_lock(&vsi_ctx_array_lock);
 	ctx->ctxid = idr_alloc(&vsi_inst_array, (void *)ctx, 1, 0, GFP_KERNEL);
 	if ((int)ctx->ctxid < 0) {
 		mutex_unlock(&vsi_ctx_array_lock);
@@ -515,10 +510,7 @@ int vsi_v4l2_handle_picconsumed(struct vsi_v4l2_msg *pmsg)
 	 * So, increase capture sequence to notify user.
 	 */
 	if (pmsg->params.dec_params.io_buffer.inbufidx < 0) {
-		if (mutex_lock_interruptible(&ctx->ctxlock)) {
-			put_ctx(ctx);
-			return -EBUSY;
-		}
+		mutex_lock(&ctx->ctxlock);
 		ctx->cap_sequence++;
 		mutex_unlock(&ctx->ctxlock);
 	}
@@ -618,10 +610,7 @@ int vsi_v4l2_notify_reschange(struct vsi_v4l2_msg *pmsg)
 		struct vsi_v4l2_mediacfg *pcfg = &ctx->mediacfg;
 		struct v4l2_daemon_dec_info *decinfo = &pmsg->params.dec_params.dec_info.dec_info;
 
-		if (mutex_lock_interruptible(&ctx->ctxlock)) {
-			put_ctx(ctx);
-			return -EBUSY;
-		}
+		mutex_lock(&ctx->ctxlock);
 		v4l2_klog(LOGLVL_BRIEF, "%llx sending event res change:%d, delay=%d", ctx->ctxid, ctx->status,
 			(ctx->status == DEC_STATUS_DECODING || ctx->status == DEC_STATUS_DRAINING) && !list_empty(&ctx->output_que.done_list));
 		v4l2_klog(LOGLVL_BRIEF, "reso=%d:%d,bitdepth=%d,stride=%d,dpb=%d:%d,orig yuvfmt=%d",
@@ -746,10 +735,7 @@ int vsi_v4l2_handle_cropchange(struct vsi_v4l2_msg *pmsg)
 		struct vsi_v4l2_mediacfg *pcfg = &ctx->mediacfg;
 		struct v4l2_event event;
 
-		if (mutex_lock_interruptible(&ctx->ctxlock)) {
-			put_ctx(ctx);
-			return -EBUSY;
-		}
+		mutex_lock(&ctx->ctxlock);
 		v4l2_klog(LOGLVL_BRIEF, "%llx sending crop change:%d:%d:%d",
 			  ctx->ctxid, ctx->status, ctx->buffed_cropcapnum, ctx->lastcapbuffer_idx);
 		v4l2_klog(LOGLVL_BRIEF, "crop info:%d:%d:%d:%d:%d:%d:%d",
@@ -841,10 +827,7 @@ int vsi_v4l2_bufferdone(struct vsi_v4l2_msg *pmsg)
 		ctx->ctxid, __func__, ctx->flag, inbufidx, outbufidx);
 	//write comes over once, so avoid this problem.
 	if (inbufidx >= 0 && inbufidx < vb2_get_num_buffers(&ctx->input_que)) {
-		if (mutex_lock_interruptible(&ctx->ctxlock)) {
-			ret = -EBUSY;
-			goto out;
-		}
+		mutex_lock(&ctx->ctxlock);
 		vq = &ctx->input_que;
 		vb = vb2_get_buffer(vq, inbufidx);
 		if (!vb) {
@@ -885,10 +868,7 @@ int vsi_v4l2_bufferdone(struct vsi_v4l2_msg *pmsg)
 		mutex_unlock(&ctx->ctxlock);
 	}
 	if (outbufidx >= 0 && outbufidx < vb2_get_num_buffers(&ctx->output_que)) {
-		if (mutex_lock_interruptible(&ctx->ctxlock)) {
-			ret = -EBUSY;
-			goto out;
-		}
+		mutex_lock(&ctx->ctxlock);
 		if (!inst_isactive(ctx)) {
 			if (!vb2_is_streaming(&ctx->output_que))
 				v4l2_klog(LOGLVL_ERROR, "%llx ignore dst buffer %d in state %d", ctx->ctxid, outbufidx, ctx->status);

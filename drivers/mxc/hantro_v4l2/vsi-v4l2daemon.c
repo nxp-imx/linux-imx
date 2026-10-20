@@ -103,8 +103,7 @@ void vsiv4l2_cleanupdaemon(void)
 	int id;
 	void *obj;
 
-	if (mutex_lock_interruptible(&ret_lock))
-		return;
+	mutex_lock(&ret_lock);
 	idr_for_each_entry(cmdarray, obj, id) {
 		if (obj) {
 			idr_remove(cmdarray, id);
@@ -133,8 +132,7 @@ int vsi_clear_daemonmsg(int instid)
 	void *obj;
 	int id;
 
-	if (mutex_lock_interruptible(&cmd_lock))
-		return -EBUSY;
+	mutex_lock(&cmd_lock);
 	idr_for_each_entry(cmdarray, obj, id) {
 		if (obj) {
 			msg = (struct vsi_v4l2_msg *)obj;
@@ -146,8 +144,7 @@ int vsi_clear_daemonmsg(int instid)
 		}
 	}
 	mutex_unlock(&cmd_lock);
-	if (mutex_lock_interruptible(&ret_lock))
-		return -EBUSY;
+	mutex_lock(&ret_lock);
 	idr_for_each_entry(retarray, obj, id) {
 		if (obj) {
 			msg = (struct vsi_v4l2_msg *)obj;
@@ -167,8 +164,7 @@ static int getMsg(struct file *fh, char __user *buf, size_t size)
 	int id, offset = 0;
 	struct vsi_v4l2_msg *obj;
 
-	if (mutex_lock_interruptible(&cmd_lock))
-		return -EBUSY;
+	mutex_lock(&cmd_lock);
 	idr_for_each_entry(cmdarray, obj, id) {
 		if (offset >= size)
 			break;
@@ -197,8 +193,7 @@ static int getRet(unsigned long seqid, int *error, s32 *retflag)
 		*error = DAEMON_ERR_DAEMON_MISSING;
 		return 1;
 	}
-	if (mutex_lock_interruptible(&ret_lock))
-		return -EBUSY;
+	mutex_lock(&ret_lock);
 	idr_for_each_entry(retarray, obj, id) {
 		if (obj) {
 			if (obj->seq_id == seqid) {
@@ -235,8 +230,7 @@ static int vsi_v4l2_sendcmd(
 	if (atomic_read(&daemon_fn) <= 0)
 		return DAEMON_ERR_DAEMON_MISSING;
 
-	if (mutex_lock_interruptible(&cmd_lock))
-		return -EBUSY;
+	mutex_lock(&cmd_lock);
 
 	v4l2_klog(LOGLVL_VERBOSE, "%s:%lx:%d:%x", __func__, instid, cmdid, param_type);
 	if (msgsize == 0) {
@@ -669,8 +663,7 @@ int vsi_v4l2_addinstance(pid_t *ppid)
 
 	v4l2_klog(LOGLVL_BRIEF, "%s from inst num %d", __func__, v4l2_fn);
 
-	if (mutex_lock_interruptible(&instance_lock))
-		return -EBUSY;
+	mutex_lock(&instance_lock);
 
 	if (v4l2_fn >= MAX_STREAMS) {
 		v4l2_klog(LOGLVL_WARNING, "opened instances more than max count:%d\n", v4l2_fn);
@@ -695,8 +688,7 @@ int vsi_v4l2_addinstance(pid_t *ppid)
 int vsi_v4l2_quitinstance(void)
 {
 	v4l2_klog(LOGLVL_BRIEF, "%s from instnum %d", __func__, v4l2_fn);
-	if (mutex_lock_interruptible(&instance_lock))
-		return -EBUSY;
+	mutex_lock(&instance_lock);
 	v4l2_fn--;
 	if (v4l2_fn == 0) {
 		struct timespec64 curtime;
@@ -797,10 +789,7 @@ static ssize_t v4l2_msg_write(struct file *fh, const char __user *buf, size_t si
 		kfree(pmsg);
 		return size;
 	}
-	if (mutex_lock_interruptible(&ret_lock)) {
-		kfree(pmsg);
-		return size;
-	}
+	mutex_lock(&ret_lock);
 	ret = idr_alloc(retarray, (void *)pmsg, 1, 0, GFP_KERNEL);
 	mutex_unlock(&ret_lock);
 	if (ret < 0)

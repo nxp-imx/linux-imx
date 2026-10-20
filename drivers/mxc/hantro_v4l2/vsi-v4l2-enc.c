@@ -133,8 +133,7 @@ static int vsi_enc_s_parm(struct file *filp, void *priv, struct v4l2_streamparm 
 	if (!binputqueue(parm->type))
 		return -EINVAL;
 
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 
 	memset(parm->parm.output.reserved, 0, sizeof(parm->parm.output.reserved));
 	if (!parm->parm.output.timeperframe.denominator)
@@ -200,8 +199,7 @@ static int vsi_enc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		return -ENODEV;
 	if (!isvalidtype(f->type, ctx->flag))
 		return -EINVAL;
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 	ret = vsiv4l2_setfmt(ctx, f);
 	set_bit(CTX_FLAG_CONFIGUPDATE_BIT, &ctx->flag);
 	mutex_unlock(&ctx->ctxlock);
@@ -273,8 +271,7 @@ static int vsi_enc_qbuf(struct file *filp, void *priv, struct v4l2_buffer *buf)
 	if (!isvalidtype(buf->type, ctx->flag))
 		return -EINVAL;
 
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 
 	if (!binputqueue(buf->type))
 		ret = vb2_qbuf(&ctx->output_que, vdev->v4l2_dev->mdev, buf);
@@ -310,8 +307,7 @@ static int vsi_enc_streamon(struct file *filp, void *priv, enum v4l2_buf_type ty
 	if (ctx->status == ENC_STATUS_ENCODING)
 		return 0;
 
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 
 	trace_vsiv4l2_stream_on(ctx, type);
 	dev_dbg(ctx->dev->dev, "[%llx] enc %s streamon\n",
@@ -364,8 +360,7 @@ static int vsi_enc_streamoff(
 	else
 		q = &ctx->output_que;
 
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 	if (binput)
 		vsiv4l2_execcmd(ctx, V4L2_DAEMON_VIDIOC_STREAMOFF_OUTPUT, &binput);
 	else
@@ -380,8 +375,7 @@ static int vsi_enc_streamoff(
 		v4l2_klog(LOGLVL_WARNING, "%llx binput:%d, enc wait strmoff done fail\n",
 			  ctx->ctxid, binput);
 
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 	vsi_v4l2_set_ctx_status(ctx, ENC_STATUS_STOPPED);
 	if (binput) {
 		clear_bit(CTX_FLAG_FORCEIDR_BIT, &ctx->flag);
@@ -419,8 +413,7 @@ static int vsi_enc_dqbuf(struct file *file, void *priv, struct v4l2_buffer *p)
 		return -EPIPE;
 	}
 
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 	ret = vb2_dqbuf(q, p, file->f_flags & O_NONBLOCK);
 	if (ret == 0) {
 		vb = vb2_get_buffer(q, p->index);
@@ -586,8 +579,7 @@ static int vsi_enc_set_selection(struct file *file, void *prv, struct v4l2_selec
 		sel_for_codec.flags = V4L2_SEL_FLAG_GE;
 		ret = vsiv4l2_verifycrop(&sel_for_codec);
 		if (!ret) {
-			if (mutex_lock_interruptible(&ctx->ctxlock))
-				return -EBUSY;
+			mutex_lock(&ctx->ctxlock);
 			pcfg->encparams.general.horOffsetSrc = sel_for_codec.r.left;
 			pcfg->encparams.general.verOffsetSrc = sel_for_codec.r.top;
 			pcfg->encparams.general.width = sel_for_codec.r.width;
@@ -614,8 +606,7 @@ static int vsi_enc_set_selection(struct file *file, void *prv, struct v4l2_selec
 
 		ret = vsiv4l2_verifycrop(s);
 		if (!ret) {
-			if (mutex_lock_interruptible(&ctx->ctxlock))
-				return -EBUSY;
+			mutex_lock(&ctx->ctxlock);
 			pcfg->encparams.general.horOffsetSrc = s->r.left;
 			pcfg->encparams.general.verOffsetSrc = s->r.top;
 			pcfg->encparams.general.width = s->r.width;
@@ -631,8 +622,7 @@ static int vsi_enc_set_selection(struct file *file, void *prv, struct v4l2_selec
 		}
 	}
 
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 	vsi_enc_set_roi_info(ctx);
 	mutex_unlock(&ctx->ctxlock);
 
@@ -719,8 +709,7 @@ static int vsi_enc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_
 
 	if (!vsi_v4l2_daemonalive())
 		return -ENODEV;
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 	v4l2_klog(LOGLVL_BRIEF, "%s:%d:%d", __func__, ctx->status, cmd->cmd);
 	switch (cmd->cmd) {
 	case V4L2_ENC_CMD_STOP:

@@ -122,8 +122,7 @@ static int vsi_dec_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	if (!isvalidtype(f->type, ctx->flag))
 		return -EINVAL;
 
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 	ret = vsiv4l2_setfmt(ctx, f);
 
 	if (V4L2_TYPE_IS_OUTPUT(f->type) && !test_bit(CTX_FLAG_SRCCHANGED_BIT, &ctx->flag)) {
@@ -178,8 +177,7 @@ static int vsi_dec_qbuf(struct file *filp, void *priv, struct v4l2_buffer *buf)
 		return -ENODEV;
 	if (!isvalidtype(buf->type, ctx->flag))
 		return -EINVAL;
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 	if (binputqueue(buf->type))
 		set_bit(CTX_FLAG_SRCBUF_BIT, &ctx->flag);
 	if (binputqueue(buf->type) && buf->bytesused == 0 &&
@@ -310,8 +308,7 @@ static int vsi_dec_streamon(struct file *filp, void *priv, enum v4l2_buf_type ty
 	if (!isvalidtype(type, ctx->flag))
 		return -EINVAL;
 
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 	trace_vsiv4l2_stream_on(ctx, type);
 	dev_dbg(ctx->dev->dev, "[%llx] %s streamon, source change %d, %d, %d, need %d, %d\n",
 		ctx->ctxid,
@@ -453,8 +450,7 @@ static int vsi_dec_streamoff(
 	else
 		q = &ctx->output_que;
 
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 
 	trace_vsiv4l2_stream_off(ctx, type);
 	dev_dbg(ctx->dev->dev,
@@ -512,8 +508,7 @@ static int vsi_dec_streamoff(
 			if (wait_event_interruptible(ctx->retbuf_queue,
 				vsi_dec_checkctx_srcbuf(ctx) != 0))
 				v4l2_klog(LOGLVL_WARNING, "%llx wait output buffer return timeout\n", ctx->ctxid);
-			if (mutex_lock_interruptible(&ctx->ctxlock))
-				return -EBUSY;
+			mutex_lock(&ctx->ctxlock);
 		}
 		clear_bit(CTX_FLAG_ENDOFSTRM_BIT, &ctx->flag);
 		clear_bit(CTX_FLAG_PRE_DRAINING_BIT, &ctx->flag);
@@ -528,8 +523,7 @@ static int vsi_dec_streamoff(
 		if (wait_event_interruptible(ctx->capoffdone_queue,
 			vsi_checkctx_capoffdone(ctx) != 0))
 			v4l2_klog(LOGLVL_WARNING, "%llx wait capture streamoff done timeout\n", ctx->ctxid);
-		if (mutex_lock_interruptible(&ctx->ctxlock))
-			return -EBUSY;
+		mutex_lock(&ctx->ctxlock);
 		ctx->buffed_capnum = 0;
 		ctx->buffed_cropcapnum = 0;
 	}
@@ -560,8 +554,7 @@ static int vsi_dec_dqbuf(struct file *file, void *priv, struct v4l2_buffer *p)
 	if (!vb2_is_streaming(q))
 		return -EPIPE;
 
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 	ret = vb2_dqbuf(q, p, file->f_flags & O_NONBLOCK);
 	if (ret == 0) {
 		vb = vb2_get_buffer(q, p->index);
@@ -781,8 +774,7 @@ static int vsi_dec_start_cmd(struct vsi_v4l2_ctx *ctx)
 	mutex_unlock(&ctx->ctxlock);
 	if (wait_event_interruptible(ctx->capoffdone_queue, vsi_checkctx_capoffdone(ctx) != 0))
 		v4l2_klog(LOGLVL_WARNING, "%llx wait capture streamoff done timeout\n", ctx->ctxid);
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 
 	vb2_clear_last_buffer_dequeued(&ctx->output_que);
 
@@ -839,8 +831,7 @@ static int vsi_dec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_
 		cmd->cmd, ctx->status, vb2_is_streaming(&ctx->output_que));
 	if (!vsi_v4l2_daemonalive())
 		return -ENODEV;
-	if (mutex_lock_interruptible(&ctx->ctxlock))
-		return -EBUSY;
+	mutex_lock(&ctx->ctxlock);
 	switch (cmd->cmd) {
 	case V4L2_DEC_CMD_STOP:
 		trace_vsiv4l2_cmd_drain(ctx, 0);
