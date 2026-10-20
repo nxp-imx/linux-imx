@@ -362,15 +362,15 @@ struct vsi_v4l2_ctx *vsi_create_ctx(void)
 	}
 	ctx->ctxid = idr_alloc(&vsi_inst_array, (void *)ctx, 1, 0, GFP_KERNEL);
 	if ((int)ctx->ctxid < 0) {
+		mutex_unlock(&vsi_ctx_array_lock);
 		kfree(ctx);
-		ctx = NULL;
-	} else {
-		ctx_seqid++;
-		if (ctx_seqid >= CTX_SEQID_UPLIMT)
-			ctx_seqid = 1;
-		ctx->ctxid |= (ctx_seqid << 32);
-		v4l2_klog(LOGLVL_BRIEF, "create ctx with %llx", ctx->ctxid);
+		return NULL;
 	}
+	ctx_seqid++;
+	if (ctx_seqid >= CTX_SEQID_UPLIMT)
+		ctx_seqid = 1;
+	ctx->ctxid |= (ctx_seqid << 32);
+	v4l2_klog(LOGLVL_BRIEF, "create ctx with %llx", ctx->ctxid);
 	kref_init(&ctx->kref);
 	mutex_unlock(&vsi_ctx_array_lock);
 	init_waitqueue_head(&ctx->retbuf_queue);
