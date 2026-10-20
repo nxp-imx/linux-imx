@@ -1882,6 +1882,8 @@ static int v4l2_enc_open(struct file *filp)
 	return 0;
 
 err_alloc:
+	vb2_queue_release(&ctx->input_que);
+	vb2_queue_release(&ctx->output_que);
 	vsi_free_dma(&ctx->custom_qp_map);
 	vsi_v4l2_remove_dbgfs_file(ctx);
 	imx_mur_release_v4l2_ctrl(ctx->recorder);
