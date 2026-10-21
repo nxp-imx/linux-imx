@@ -220,6 +220,50 @@ void pfce_msg_hmac_pack(struct pfce_mu_ctx *ctx, bool generate, u8 keyslot,
 }
 
 /**
+ * pfce_msg_hash_pack - build one plain hash descriptor in the MU buffer
+ * @ctx: transport context
+ * @hash_algo: hash to compute, one of PFCE_HASH_*
+ * @src: DMA address of the input buffer
+ * @len: payload length in bytes
+ * @digest: DMA address the digest is written to
+ * @slot: packing slot to write the descriptor into
+ * @flag: descriptor flag bits, see PFCE_FLAG_*
+ * @status_buf: per-request status buffer
+ * @status_buf_dma: DMA address of @status_buf
+ *
+ * The same descriptor as an HMAC request, less the key: an unkeyed hash names
+ * no key slot, so the upper half of the flag word is reserved and only the
+ * hash selector is folded in alongside @flag. Written as a whole word rather
+ * than through the HMAC packer with a zero slot, because a zero slot is a
+ * valid key slot and the two requests mean different things by that field.
+ *
+ * There is no direction to choose: the engine only generates a digest for an
+ * unkeyed hash, so the command id is fixed.
+ *
+ * Only writes the descriptor; the caller submits it with pfce_msg_push(). The
+ * status buffer is preset to success because firmware writes it only when the
+ * request fails.
+ */
+void pfce_msg_hash_pack(struct pfce_mu_ctx *ctx, u32 hash_algo, dma_addr_t src,
+			u32 len, dma_addr_t digest, u32 slot, u8 flag,
+			struct pfce_status_buf *status_buf,
+			dma_addr_t status_buf_dma)
+{
+	void __iomem *desc = ctx->msg_buf + slot * PFCE_SLOT_SIZE;
+
+	memset(status_buf, 0, sizeof(*status_buf));
+	status_buf->status_code = PFCE_PACK_MSG_STATUS_SUCCESS;
+
+	iowrite32(PFCE_VERSION | (PFCE_HASH_SZ >> 2) << 8 | PFCE_HASH << 16 |
+		  PFCE_TAG << 24, desc);
+	iowrite32(status_buf_dma, desc + 0x04);
+	iowrite32(hash_algo << PFCE_HASH_ALGO_SHIFT | flag, desc + 0x08);
+	iowrite32(digest, desc + 0x0c);
+	iowrite32(len, desc + 0x10);
+	iowrite32(src, desc + 0x14);
+}
+
+/**
  * pfce_msg_set_irq - ask an already-staged descriptor for a doorbell
  * @ctx: transport context
  * @slot: packing slot holding the descriptor
