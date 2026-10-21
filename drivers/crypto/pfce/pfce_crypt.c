@@ -166,6 +166,7 @@ enum pfce_sr_state {
  * @encrypt: direction of the request
  * @chain_mode: chaining mode of the request
  * @key_slot: engine key slot to use
+ * @key_token: token bound to @key_slot, presented alongside it
  * @req_id: identifier firmware gave this request when it was pushed
  * @cryptlen: payload length handed to the engine
  * @src_sg: scatterlist the payload was taken from
@@ -215,6 +216,7 @@ struct pfce_sw_req {
 	bool encrypt;
 	enum pfce_aes_chain_mode chain_mode;
 	u8 key_slot;
+	u32 key_token;
 
 	u32 req_id;
 	u32 cryptlen;
@@ -313,14 +315,13 @@ struct pfce_stats {
  * @inflight: requests handed to the engine, awaiting completion
  * @min_push_depth: free credit below which a new batch is not started
  * @consumer: single-threaded worker draining the ring
- * @key_slots: engine key slots currently held by a transform
- * @key_slots_dirty: slots holding a key that could not be erased
- * @key_slot_len: length of the key loaded in each slot
+ * @key_slots_dirty: slots holding a key that could not be unloaded
+ * @key_slots_hmac: which of @key_slots_dirty belong to the HMAC cache
  * @stats: counters for the debugfs report
  * @debugfs: this device's debugfs directory
  * @tfms: transforms holding a key slot, so they can be reloaded after resume
  * @tfms_lock: protects @tfms
- * @lock: protects the ring indices and @key_slots
+ * @lock: protects the ring indices and the dirty slot set
  */
 struct pfce_dev {
 	struct device *dev;
@@ -416,32 +417,20 @@ struct pfce_dev {
 	} consumer;
 
 	/*
-	 * The engine has a small fixed number of key slots, so they are
-	 * tracked rather than handed out from a cursor: a transform that is
-	 * freed gives its slot back, and the next one to set a key takes it.
+	 * Slots are allocated by firmware, not here: a load reports which slot
+	 * it took and the token minted for it. The same caches are also fed by
+	 * the enclave pushing a key from its own key store, so the driver
+	 * cannot know which slots are free and does not try to track them.
 	 *
-	 * A slot whose key could not be erased stays set in @key_slots and is
-	 * also recorded in @key_slots_dirty: the key is still in it, so it
-	 * must not be handed out, but no transform owns it any more, so a
-	 * later erase retries it. @key_slot_len is the length loaded in each
-	 * slot, kept because the owning transform is gone by the time a retry
-	 * needs to describe the slot to firmware; zero means the slot holds no
-	 * key.
+	 * A slot whose key could not be wiped is recorded in @key_slots_dirty
+	 * so a later teardown retries it, together with the cache it belongs
+	 * to in @key_slots_hmac: an unload names both, and the owning transform
+	 * is gone by the time a retry runs. The set is bounded by the number of
+	 * slots either cache has, because a slot can only be dirty while no
+	 * transform owns it.
 	 */
-	DECLARE_BITMAP(key_slots, PFCE_MAX_KEY_SLOTS);
 	DECLARE_BITMAP(key_slots_dirty, PFCE_MAX_KEY_SLOTS);
-	u8 key_slot_len[PFCE_MAX_KEY_SLOTS];
-
-	/*
-	 * The HMAC key cache is a separate bank of the same depth, indexed by
-	 * its own slot numbers, so it is tracked separately: a slot number
-	 * means nothing without knowing which cache it belongs to. There is no
-	 * dirty set for it because an HMAC key is retired by loading zeros over
-	 * it, and a failure to do that leaves the slot marked busy and is
-	 * reported; the cipher caches retry those, which needs the length that
-	 * only the AES request carries.
-	 */
-	DECLARE_BITMAP(hmac_key_slots, PFCE_MAX_KEY_SLOTS);
+	DECLARE_BITMAP(key_slots_hmac, PFCE_MAX_KEY_SLOTS);
 
 	struct pfce_stats stats;
 	struct dentry *debugfs;
@@ -449,7 +438,7 @@ struct pfce_dev {
 	struct list_head tfms;
 	struct mutex tfms_lock;	/* protects tfms */
 
-	spinlock_t lock;	/* protects sw_ring indices and key_slots */
+	spinlock_t lock;	/* protects sw_ring indices and dirty slots */
 };
 
 /**
@@ -459,33 +448,32 @@ struct pfce_dev {
  * @fallback_aead: software AEAD used instead for a GCM transform
  * @fallback_ahash: software hash used instead for an HMAC transform
  * @chain_mode: chaining mode this transform implements
- * @key_slot: engine key slot holding this transform's key
+ * @key_ref: engine key slot holding this transform's key, and its token
  * @hash_algo: hash an HMAC transform computes, one of PFCE_HASH_*
  * @digestlen: digest length of an HMAC transform, in bytes
- * @slot_owned: true once @key_slot has been claimed and this transform linked
+ * @slot_owned: true once @key_ref has been filled in and this transform linked
  *		into the device list
- * @key_valid: true while @key_slot holds exactly @key
+ * @key_valid: true while the slot named by @key_ref holds exactly @key
  * @key: key material, kept so the slot can be reloaded after resume
  * @keylen: length of @key in bytes
  * @list: links this transform into the device's list
  *
  * @slot_owned and @key_valid are separate because they answer different
  * questions and do not fail together. @slot_owned says the slot belongs to
- * this transform and must be erased and returned when it is freed; it is set
- * once and cleared only at teardown. @key_valid says the engine copy of the
- * key can be trusted, and a failed load clears it while the slot stays owned.
- * Keeping teardown keyed to ownership rather than to key state is what stops a
- * failed load from stranding the transform on the device list or leaking its
- * slot.
+ * this transform and must be unloaded when it is freed; it is set once and
+ * cleared only at teardown. @key_valid says the engine copy of the key can be
+ * trusted, and a failed load clears it while the slot stays owned. Keeping
+ * teardown keyed to ownership rather than to key state is what stops a failed
+ * load from stranding the transform on the device list or leaking its slot.
  *
  * Exactly one of @fallback and @fallback_aead is set, chosen by @chain_mode:
  * a GCM transform needs an AEAD to fall back to, because the request it has to
  * serve carries associated data and a tag that a skcipher cannot express.
  * An HMAC transform uses @fallback_ahash for the same reason.
  *
- * @key_slot indexes the AES key cache for a cipher transform and the HMAC one
- * for a hash transform. The two caches are independent banks, so the number
- * only means something together with @chain_mode.
+ * The slot in @key_ref indexes the AES key cache for a cipher transform and
+ * the HMAC one for a hash transform. The two caches are independent banks, so
+ * the number only means something together with @chain_mode.
  *
  * @key is sized for the longest key either cache takes, which is the HMAC one:
  * a cipher key is at most 32 bytes, but an HMAC key may be as long as the
@@ -497,7 +485,7 @@ struct pfce_cipher_ctx {
 	struct crypto_aead *fallback_aead;
 	struct crypto_ahash *fallback_ahash;
 	enum pfce_aes_chain_mode chain_mode;
-	u8 key_slot;
+	struct pfce_key_ref key_ref;
 	u32 hash_algo;
 	u32 digestlen;
 	bool slot_owned;
@@ -680,52 +668,98 @@ static void pfce_doorbell(void *data)
 }
 
 /*
- * Claim a key slot. Returns PFCE_MAX_KEY_SLOTS when the engine has none
- * left, which is not an error: the transform falls back to software.
+ * Retry the slots an earlier unload could not wipe. Called once an unload has
+ * succeeded, which says firmware is answering again, so the slots that failed
+ * before are worth another attempt. One that fails again simply stays dirty
+ * for the next time.
+ *
+ * The dirty set is sampled under the lock and the messages are sent outside
+ * it, because sending one sleeps.
  */
-static u32 pfce_claim_key_slot(struct pfce_dev *pfce)
+static void pfce_retry_dirty_slots(struct pfce_dev *pfce)
 {
+	DECLARE_BITMAP(dirty, PFCE_MAX_KEY_SLOTS);
+	DECLARE_BITMAP(hmac, PFCE_MAX_KEY_SLOTS);
 	u32 slot;
 
-	guard(spinlock)(&pfce->lock);
+	scoped_guard(spinlock, &pfce->lock) {
+		bitmap_copy(dirty, pfce->key_slots_dirty, PFCE_MAX_KEY_SLOTS);
+		bitmap_copy(hmac, pfce->key_slots_hmac, PFCE_MAX_KEY_SLOTS);
+	}
 
-	slot = find_first_zero_bit(pfce->key_slots, PFCE_MAX_KEY_SLOTS);
-	if (slot < PFCE_MAX_KEY_SLOTS)
-		__set_bit(slot, pfce->key_slots);
+	for_each_set_bit(slot, dirty, PFCE_MAX_KEY_SLOTS) {
+		u32 type = test_bit(slot, hmac) ? PFCE_KEY_TYPE_HMAC :
+						  PFCE_KEY_TYPE_AES;
 
-	return slot;
-}
+		if (pfce_msg_unload_key(pfce->transport.se, slot, type))
+			continue;
 
-static void pfce_free_key_slot(struct pfce_dev *pfce, u32 slot)
-{
-	guard(spinlock)(&pfce->lock);
+		dev_dbg(pfce->dev, "recovered key slot %u\n", slot);
 
-	__clear_bit(slot, pfce->key_slots);
+		scoped_guard(spinlock, &pfce->lock) {
+			__clear_bit(slot, pfce->key_slots_dirty);
+			__clear_bit(slot, pfce->key_slots_hmac);
+		}
+	}
 }
 
 /*
- * The same, for the HMAC key cache. Kept apart from the cipher one because the
- * two caches are independent banks and a slot number only means something
- * alongside the cache it came from.
+ * Give a key slot back to the engine. This is the only way a slot is freed: a
+ * key stays loaded across a close of the service, so a slot that is not
+ * unloaded is lost until the engine is reset.
+ *
+ * No token is presented, which is deliberate in the protocol: a slot can be
+ * wiped by number alone. That is what lets this run from a teardown path with
+ * nothing to report a failure to.
+ *
+ * @hmac says which cache @ref came from. A failure leaves the key in the slot,
+ * so the slot is recorded as dirty, along with its cache, and a later unload
+ * retries it.
  */
-static u32 pfce_claim_hmac_key_slot(struct pfce_dev *pfce)
+static void pfce_unload_key_slot(struct pfce_dev *pfce,
+				 const struct pfce_key_ref *ref, bool hmac)
 {
-	u32 slot;
+	u32 type = hmac ? PFCE_KEY_TYPE_HMAC : PFCE_KEY_TYPE_AES;
+	int ret;
 
-	guard(spinlock)(&pfce->lock);
+	ret = pfce_msg_unload_key(pfce->transport.se, ref->slot, type);
+	if (ret) {
+		/*
+		 * The key is still in the slot and no transform owns it any
+		 * more, so remember it: the next unload and the next resume
+		 * both retry it. There is no caller to report this to, so say
+		 * so here.
+		 */
+		scoped_guard(spinlock, &pfce->lock) {
+			__set_bit(ref->slot, pfce->key_slots_dirty);
+			__assign_bit(ref->slot, pfce->key_slots_hmac, hmac);
+		}
 
-	slot = find_first_zero_bit(pfce->hmac_key_slots, PFCE_MAX_KEY_SLOTS);
-	if (slot < PFCE_MAX_KEY_SLOTS)
-		__set_bit(slot, pfce->hmac_key_slots);
+		dev_err(pfce->dev, "failed to unload key slot %u: %d\n",
+			ref->slot, ret);
+		return;
+	}
 
-	return slot;
+	/* Firmware is answering, so sweep up anything left behind earlier. */
+	pfce_retry_dirty_slots(pfce);
 }
 
-static void pfce_free_hmac_key_slot(struct pfce_dev *pfce, u32 slot)
+/*
+ * True when a slot number is one the engine could have handed out. Firmware
+ * allocates the slots, so this only guards against a response that cannot be
+ * acted on: a slot outside the caches has no bit in the dirty set and could
+ * not be unloaded, so a transform is better off on the fallback than holding
+ * a reference it can never release.
+ */
+static bool pfce_slot_in_range(struct pfce_dev *pfce, u32 slot)
 {
-	guard(spinlock)(&pfce->lock);
+	if (slot < PFCE_MAX_KEY_SLOTS)
+		return true;
 
-	__clear_bit(slot, pfce->hmac_key_slots);
+	dev_warn_once(pfce->dev, "firmware returned key slot %u, out of range\n",
+		      slot);
+
+	return false;
 }
 
 /*
@@ -737,49 +771,46 @@ static int pfce_install_key(struct pfce_cipher_ctx *ctx, const u8 *key,
 			    unsigned int keylen)
 {
 	struct pfce_dev *pfce = ctx->pfce;
-	bool claimed = false;
-	u32 slot;
+	struct pfce_key_ref ref;
 	int ret;
 
 	/*
-	 * A transform keeps its slot for its whole lifetime, so only claim one
-	 * the first time a key is set; a re-key overwrites the slot in place.
+	 * A re-key allocates a fresh slot rather than overwriting the one this
+	 * transform holds: firmware chooses where a key lands and offers no way
+	 * to name a destination. The old slot is therefore unloaded afterwards,
+	 * once the new one is known to be good, so a failed re-key leaves the
+	 * transform on the key it already had.
 	 */
-	if (ctx->slot_owned) {
-		slot = ctx->key_slot;
-	} else {
-		slot = pfce_claim_key_slot(pfce);
-		if (slot >= PFCE_MAX_KEY_SLOTS) {
-			/*
-			 * Out of slots: the fallback is already keyed, so the
-			 * transform still works, just without offload. Counted
-			 * because it is silent otherwise, and it caps how many
-			 * transforms can be offloaded at once.
-			 */
-			atomic64_inc(&pfce->stats.no_key_slot);
-			dev_dbg(pfce->dev, "no free key slot, using fallback\n");
-			return 0;
-		}
-		claimed = true;
-	}
-
-	ret = pfce_msg_load_key(pfce->transport.se, slot, key, keylen);
+	ret = pfce_msg_load_key(pfce->transport.se, key, keylen, &ref);
 	if (ret) {
 		/*
-		 * Give a slot claimed above straight back: nothing was written
-		 * to it, and holding it would lose it for the lifetime of the
-		 * device. A re-key that fails keeps its slot, because the key
-		 * already in it is still the one this transform owns.
-		 *
-		 * Either way the engine no longer holds a key this transform
-		 * can use, so only the validity is dropped. The ownership is
-		 * left exactly as it was: clearing it for a re-key would strand
-		 * the transform on the device list with a slot nothing returns.
+		 * Out of slots is not a device failure: the fallback is already
+		 * keyed, so the transform still works, just without offload.
+		 * Counted because it is otherwise silent, and it is what caps
+		 * how many transforms can be offloaded at once. The caches are
+		 * shared with the enclave, so this can happen with no other
+		 * transform of this driver holding a slot.
 		 */
-		if (claimed)
-			pfce_free_key_slot(pfce, slot);
+		if (ret == -ENOSPC) {
+			atomic64_inc(&pfce->stats.no_key_slot);
+			dev_dbg(pfce->dev, "no free key slot, using fallback\n");
+			ctx->key_valid = false;
+			return 0;
+		}
+
+		/*
+		 * The engine no longer holds a key this transform can use, so
+		 * only the validity is dropped. The ownership is left exactly
+		 * as it was: clearing it for a re-key would strand the
+		 * transform on the device list with a slot nothing unloads.
+		 */
 		ctx->key_valid = false;
 		return ret;
+	}
+
+	if (!pfce_slot_in_range(pfce, ref.slot)) {
+		ctx->key_valid = false;
+		return 0;
 	}
 
 	/*
@@ -791,19 +822,23 @@ static int pfce_install_key(struct pfce_cipher_ctx *ctx, const u8 *key,
 	memcpy(ctx->key, key, keylen);
 	ctx->keylen = keylen;
 
-	ctx->key_slot = slot;
-
 	/*
-	 * Recorded per slot as well as per transform: an erase that has to be
-	 * retried happens after the owning transform is gone, and the retry
-	 * still has to tell firmware how long the key in the slot is.
+	 * Retire the slot the transform was using before this one. Done only
+	 * after the new key is in, so the transform is never without a usable
+	 * slot, and reported rather than propagated: the re-key itself
+	 * succeeded, and a slot that cannot be unloaded is recorded for a
+	 * later retry.
 	 */
-	pfce->key_slot_len[slot] = keylen;
+	if (ctx->slot_owned)
+		pfce_unload_key_slot(pfce, &ctx->key_ref,
+				     pfce_is_ahash(ctx->chain_mode));
+
+	ctx->key_ref = ref;
 
 	/*
-	 * Linked once, when the slot is first claimed. Keyed to ownership
-	 * rather than to key validity, so a re-key after a failed load does
-	 * not add an already-linked transform a second time.
+	 * Linked once, when the first slot is taken. Keyed to ownership rather
+	 * than to key validity, so a re-key after a failed load does not add an
+	 * already-linked transform a second time.
 	 */
 	if (!ctx->slot_owned) {
 		ctx->slot_owned = true;
@@ -897,8 +932,7 @@ static int pfce_hmac_setkey(struct crypto_ahash *tfm, const u8 *key,
 {
 	struct pfce_cipher_ctx *ctx = crypto_ahash_ctx(tfm);
 	struct pfce_dev *pfce = ctx->pfce;
-	bool claimed = false;
-	u32 slot;
+	struct pfce_key_ref ref;
 	int ret;
 
 	/* Keyed first, so a request can always be served. */
@@ -921,33 +955,38 @@ static int pfce_hmac_setkey(struct crypto_ahash *tfm, const u8 *key,
 		return 0;
 	}
 
-	/* As for a cipher: claim once, then re-key the slot in place. */
-	if (ctx->slot_owned) {
-		slot = ctx->key_slot;
-	} else {
-		slot = pfce_claim_hmac_key_slot(pfce);
-		if (slot >= PFCE_MAX_KEY_SLOTS) {
+	/*
+	 * As for a cipher: firmware chooses the slot, so a re-key lands in a
+	 * fresh one and the old one is unloaded once the new key is in.
+	 */
+	ret = pfce_msg_load_hmac_key(pfce->transport.se, ctx->hash_algo, key,
+				     keylen, &ref);
+	if (ret) {
+		if (ret == -ENOSPC) {
 			atomic64_inc(&pfce->stats.no_key_slot);
 			dev_dbg(pfce->dev,
 				"no free HMAC key slot, using fallback\n");
+			ctx->key_valid = false;
 			return 0;
 		}
-		claimed = true;
-	}
 
-	ret = pfce_msg_load_hmac_key(pfce->transport.se, slot, ctx->hash_algo,
-				     key, keylen);
-	if (ret) {
-		if (claimed)
-			pfce_free_hmac_key_slot(pfce, slot);
 		ctx->key_valid = false;
 		return ret;
+	}
+
+	if (!pfce_slot_in_range(pfce, ref.slot)) {
+		ctx->key_valid = false;
+		return 0;
 	}
 
 	/* Kept so the slot can be reloaded after a resume, as for a cipher. */
 	memcpy(ctx->key, key, keylen);
 	ctx->keylen = keylen;
-	ctx->key_slot = slot;
+
+	if (ctx->slot_owned)
+		pfce_unload_key_slot(pfce, &ctx->key_ref, true);
+
+	ctx->key_ref = ref;
 
 	if (!ctx->slot_owned) {
 		ctx->slot_owned = true;
@@ -1222,26 +1261,27 @@ static bool pfce_stage_one(struct pfce_dev *pfce)
 				   sr->status_buf_dma);
 	} else if (pfce_is_ahash(sr->chain_mode)) {
 		pfce_msg_hmac_pack(&pfce->transport.mu, true, sr->key_slot,
-				   sr->hash_algo, sr->src_dma, sr->cryptlen,
-				   sr->digest_dma, pfce->batch.slot, flag,
-				   sr->status_buf, sr->status_buf_dma);
+				   sr->key_token, sr->hash_algo, sr->src_dma,
+				   sr->cryptlen, sr->digest_dma,
+				   pfce->batch.slot, flag, sr->status_buf,
+				   sr->status_buf_dma);
 	} else if (pfce_is_aead(sr->chain_mode)) {
 		struct aead_request *req = sr->req;
 
 		pfce_msg_gcm_pack(&pfce->transport.mu, sr->encrypt,
-				  sr->key_slot, req->iv, GCM_AES_IV_SIZE,
-				  sr->src_dma, sr->dst_dma, sr->cryptlen,
-				  sr->tag_dma, sr->taglen, sr->aad_dma,
-				  sr->aadlen, pfce->batch.slot, flag,
-				  sr->status_buf, sr->status_buf_dma);
+				  sr->key_slot, sr->key_token, req->iv,
+				  GCM_AES_IV_SIZE, sr->src_dma, sr->dst_dma,
+				  sr->cryptlen, sr->tag_dma, sr->taglen,
+				  sr->aad_dma, sr->aadlen, pfce->batch.slot,
+				  flag, sr->status_buf, sr->status_buf_dma);
 	} else {
 		struct skcipher_request *req = sr->req;
 
 		pfce_msg_aes_pack(&pfce->transport.mu, sr->chain_mode,
-				  sr->encrypt, sr->key_slot, req->iv,
-				  sr->src_dma, sr->dst_dma, sr->cryptlen,
-				  pfce->batch.slot, flag, sr->status_buf,
-				  sr->status_buf_dma);
+				  sr->encrypt, sr->key_slot, sr->key_token,
+				  req->iv, sr->src_dma, sr->dst_dma,
+				  sr->cryptlen, pfce->batch.slot, flag,
+				  sr->status_buf, sr->status_buf_dma);
 	}
 
 	pfce->batch.sr[pfce->batch.slot] = sr;
@@ -1387,6 +1427,20 @@ static void pfce_reap(struct pfce_dev *pfce)
 			    sr->status_buf->error_info ==
 			    PFCE_EINFO_VERIFY_FAILED) {
 				err = -EBADMSG;
+			} else if (sr->status_buf->error_info ==
+				   PFCE_EINFO_TOKEN_MISMATCH) {
+				/*
+				 * The slot this request named is no longer the
+				 * one the key was loaded into, or the key has
+				 * been wiped out from under it. Said once per
+				 * device: the transform cannot recover on its
+				 * own, and every later request of it would
+				 * repeat the message.
+				 */
+				dev_warn_once(pfce->dev,
+					      "key slot %u rejected the token; offload is lost for this key\n",
+					      sr->key_slot);
+				err = -EIO;
 			} else {
 				dev_err(pfce->dev,
 					"request failed: status 0x%x, error info 0x%x\n",
@@ -1503,7 +1557,8 @@ static int pfce_fallback_crypt(struct skcipher_request *req)
  */
 static struct pfce_sw_req *pfce_claim_slot(struct pfce_dev *pfce, void *req,
 					   enum pfce_aes_chain_mode chain_mode,
-					   bool encrypt, u8 key_slot)
+					   bool encrypt,
+					   const struct pfce_key_ref *key_ref)
 {
 	struct pfce_sw_req *sr;
 
@@ -1555,7 +1610,8 @@ static struct pfce_sw_req *pfce_claim_slot(struct pfce_dev *pfce, void *req,
 	sr->req = req;
 	sr->encrypt = encrypt;
 	sr->chain_mode = chain_mode;
-	sr->key_slot = key_slot;
+	sr->key_slot = key_ref->slot;
+	sr->key_token = key_ref->token;
 
 	pfce->sw_ring.head = (pfce->sw_ring.head + 1) % PFCE_SW_FIFO_DEPTH;
 	pfce->sw_ring.count++;
@@ -1610,7 +1666,7 @@ static int pfce_skcipher_do_one_req(struct crypto_engine *engine, void *areq)
 	}
 
 	sr = pfce_claim_slot(pfce, req, ctx->chain_mode, rctx->encrypt,
-			     ctx->key_slot);
+			     &ctx->key_ref);
 	if (!sr)
 		return -ENOSPC;
 
@@ -1740,7 +1796,7 @@ static int pfce_aead_do_one_req(struct crypto_engine *engine, void *areq)
 	}
 
 	sr = pfce_claim_slot(pfce, req, ctx->chain_mode, rctx->encrypt,
-			     ctx->key_slot);
+			     &ctx->key_ref);
 	if (!sr)
 		return -ENOSPC;
 
@@ -1859,7 +1915,8 @@ static int pfce_ahash_do_one_req(struct crypto_engine *engine, void *areq)
 		return 0;
 	}
 
-	sr = pfce_claim_slot(pfce, req, ctx->chain_mode, true, ctx->key_slot);
+	sr = pfce_claim_slot(pfce, req, ctx->chain_mode, true,
+			     &ctx->key_ref);
 	if (!sr)
 		return -ENOSPC;
 
@@ -2151,115 +2208,6 @@ static int pfce_cra_init(struct crypto_skcipher *tfm)
 	return 0;
 }
 
-/*
- * Overwrite a key slot with an all-zero key. Firmware offers no delete
- * command, so overwriting is how a slot is retired: a slot released without
- * it would keep live key material in engine RAM for whoever claims it next.
- */
-static int pfce_wipe_key_slot(struct pfce_dev *pfce, u32 slot)
-{
-	u8 zeros[AES_MAX_KEY_SIZE] = {};
-	int ret;
-
-	ret = pfce_msg_load_key(pfce->transport.se, slot, zeros,
-				pfce->key_slot_len[slot]);
-	if (ret)
-		return ret;
-
-	/*
-	 * The slot holds zeros now, so there is no length left to remember.
-	 * Cleared only on success: a wipe that failed has to be retried, and
-	 * the retry still needs the length to describe the slot.
-	 */
-	pfce->key_slot_len[slot] = 0;
-
-	return 0;
-}
-
-/*
- * Retry the slots an earlier erase could not clear. Called once an erase has
- * succeeded, which says firmware is answering again, so the slots that failed
- * before are worth another attempt. One that fails again simply stays dirty
- * for the next time.
- *
- * The dirty set is sampled under the lock and the messages are sent outside
- * it, because sending one sleeps.
- */
-static void pfce_retry_dirty_slots(struct pfce_dev *pfce)
-{
-	DECLARE_BITMAP(dirty, PFCE_MAX_KEY_SLOTS);
-	u32 slot;
-
-	scoped_guard(spinlock, &pfce->lock)
-		bitmap_copy(dirty, pfce->key_slots_dirty, PFCE_MAX_KEY_SLOTS);
-
-	for_each_set_bit(slot, dirty, PFCE_MAX_KEY_SLOTS) {
-		if (pfce_wipe_key_slot(pfce, slot))
-			continue;
-
-		dev_dbg(pfce->dev, "recovered key slot %u\n", slot);
-
-		scoped_guard(spinlock, &pfce->lock) {
-			__clear_bit(slot, pfce->key_slots_dirty);
-			__clear_bit(slot, pfce->key_slots);
-		}
-	}
-}
-
-/* Erase a key slot and give it back. */
-static void pfce_erase_key_slot(struct pfce_dev *pfce, u32 slot)
-{
-	int ret;
-
-	ret = pfce_wipe_key_slot(pfce, slot);
-	if (ret) {
-		/*
-		 * The key is still in the slot, so it must not be handed out.
-		 * Leave it marked busy and record it as dirty: no transform
-		 * owns it any more, so the next erase and the next resume both
-		 * retry it. There is no caller to report this to, so say so
-		 * here.
-		 */
-		scoped_guard(spinlock, &pfce->lock)
-			__set_bit(slot, pfce->key_slots_dirty);
-
-		dev_err(pfce->dev, "failed to erase key slot %u: %d\n",
-			slot, ret);
-		return;
-	}
-
-	pfce_free_key_slot(pfce, slot);
-
-	/* Firmware is answering, so sweep up anything left behind earlier. */
-	pfce_retry_dirty_slots(pfce);
-}
-
-/*
- * Erase an HMAC key slot and give it back. Like the cipher one, the slot is
- * retired by loading zeros over it, because firmware offers no delete.
- *
- * A failure here only loses the slot: it stays marked busy, so it is not
- * handed out again with a key still in it. There is no dirty set to retry
- * from, because a retry would need the hash the key was loaded under and no
- * transform owns the slot any more.
- */
-static void pfce_erase_hmac_key_slot(struct pfce_dev *pfce, u32 slot,
-				     u32 hash_algo)
-{
-	u8 zeros[PFCE_HMAC_KEY_MAX] = {};
-	int ret;
-
-	ret = pfce_msg_load_hmac_key(pfce->transport.se, slot, hash_algo,
-				     zeros, sizeof(zeros));
-	if (ret) {
-		dev_err(pfce->dev, "failed to erase HMAC key slot %u: %d\n",
-			slot, ret);
-		return;
-	}
-
-	pfce_free_hmac_key_slot(pfce, slot);
-}
-
 static int pfce_aead_cra_init(struct crypto_aead *tfm)
 {
 	struct aead_alg *alg = crypto_aead_alg(tfm);
@@ -2295,22 +2243,21 @@ static void pfce_release_key(struct pfce_cipher_ctx *ctx)
 	/*
 	 * Reached only once the crypto API has dropped the last reference to
 	 * this transform, so nothing of ours can still be in flight for it and
-	 * the slot is free to erase. Unlinking first keeps a concurrent resume
+	 * the slot is free to unload. Unlinking first keeps a concurrent resume
 	 * from reloading a key that is about to be wiped.
 	 *
 	 * Gated on ownership, not on key validity: a slot whose key failed to
 	 * load is still owned, and still holds whatever was in it, so it has
-	 * to be erased and returned here like any other.
+	 * to be unloaded here like any other. Unloading is also the only way
+	 * the slot comes back: it would otherwise stay loaded until the engine
+	 * is reset, whatever this driver does afterwards.
 	 */
 	if (ctx->slot_owned) {
 		scoped_guard(mutex, &ctx->pfce->tfms_lock)
 			list_del(&ctx->list);
 
-		if (pfce_is_ahash(ctx->chain_mode))
-			pfce_erase_hmac_key_slot(ctx->pfce, ctx->key_slot,
-						 ctx->hash_algo);
-		else
-			pfce_erase_key_slot(ctx->pfce, ctx->key_slot);
+		pfce_unload_key_slot(ctx->pfce, &ctx->key_ref,
+				     pfce_is_ahash(ctx->chain_mode));
 	}
 
 	memzero_explicit(ctx->key, sizeof(ctx->key));
@@ -2656,7 +2603,7 @@ static int pfce_stats_show(struct seq_file *sf, void *data)
 	u64 pushes = pfce->stats.pushes;
 	u64 requests = 0;
 	u64 fallback = 0;
-	u32 used, dirty;
+	u32 dirty;
 	u32 i;
 
 	seq_printf(sf, "credit\t\t%u\n", pfce->inflight.credit);
@@ -2669,20 +2616,18 @@ static int pfce_stats_show(struct seq_file *sf, void *data)
 		   atomic64_read(&pfce->stats.slot_busy));
 
 	/*
-	 * Derived from the allocator rather than counted alongside it, so the
-	 * two cannot disagree. @no_key_slot is the one worth watching: it says
-	 * a transform was denied offload because all eight were taken.
+	 * Firmware owns the caches, so there is no free count to report: the
+	 * enclave draws on the same slots and the driver is not told when it
+	 * does. @no_key_slot is what is left to watch, and it is the useful
+	 * number anyway: it says a transform was denied offload because the
+	 * cache it needed was full.
 	 */
-	scoped_guard(spinlock, &pfce->lock) {
-		used = bitmap_weight(pfce->key_slots, PFCE_MAX_KEY_SLOTS);
+	scoped_guard(spinlock, &pfce->lock)
 		dirty = bitmap_weight(pfce->key_slots_dirty,
 				      PFCE_MAX_KEY_SLOTS);
-	}
 
-	seq_printf(sf, "key_slots\t%u free of %u\n",
-		   PFCE_MAX_KEY_SLOTS - used, PFCE_MAX_KEY_SLOTS);
 	if (dirty)
-		seq_printf(sf, "  leaked\t%u\n", dirty);
+		seq_printf(sf, "key_slots\t%u not unloaded\n", dirty);
 	seq_printf(sf, "no_key_slot\t%lld\n",
 		   atomic64_read(&pfce->stats.no_key_slot));
 
@@ -3253,10 +3198,10 @@ static int pfce_resume(struct device *dev)
 		return ret;
 
 	/*
-	 * Retry the slots an erase failed to clear, before anything is
+	 * Retry the slots an unload failed to wipe, before anything is
 	 * reloaded: the service has just been reopened, so firmware is
 	 * answering, and a slot recovered here is free for the next
-	 * transform rather than lost until the device is unbound.
+	 * transform rather than lost until the engine is reset.
 	 */
 	pfce_retry_dirty_slots(pfce);
 
@@ -3266,33 +3211,48 @@ static int pfce_resume(struct device *dev)
 		 * unconditionally because firmware offers no way to read a slot back:
 		 * the driver cannot tell a slot that survived from one that did not,
 		 * so it assumes the worst rather than risk offloading to an empty one.
+		 *
+		 * A reload does not restore the slot the transform had: firmware
+		 * allocates afresh and mints a new token, so what comes back has
+		 * to be adopted. The old reference is simply dropped rather than
+		 * unloaded, because the cache it named is gone with the power
+		 * cycle that emptied it.
 		 */
 		scoped_guard(mutex, &pfce->tfms_lock) {
 			list_for_each_entry(ctx, &pfce->tfms, list) {
+				struct pfce_key_ref ref;
+
 				if (pfce_is_ahash(ctx->chain_mode))
 					ret = pfce_msg_load_hmac_key(pfce->transport.se,
-								     ctx->key_slot,
 								     ctx->hash_algo,
 								     ctx->key,
-								     ctx->keylen);
+								     ctx->keylen,
+								     &ref);
 				else
 					ret = pfce_msg_load_key(pfce->transport.se,
-								ctx->key_slot, ctx->key,
-								ctx->keylen);
+								ctx->key, ctx->keylen,
+								&ref);
+
+				if (!ret && !pfce_slot_in_range(pfce, ref.slot))
+					ret = -ERANGE;
 
 				/*
 				 * Set either way: a transform downgraded by an earlier
 				 * failure is offloading again once its key is back, and
 				 * one that fails here must not offload to a slot whose
 				 * contents are unknown. The slot stays owned in both
-				 * cases, so teardown still erases and returns it.
+				 * cases, so teardown still unloads it.
 				 */
 				ctx->key_valid = !ret;
 
-				if (ret)
+				if (ret) {
 					dev_err(dev,
 						"failed to restore key slot %u: %d\n",
-						ctx->key_slot, ret);
+						ctx->key_ref.slot, ret);
+					continue;
+				}
+
+				ctx->key_ref = ref;
 			}
 		}
 	}

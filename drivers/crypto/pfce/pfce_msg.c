@@ -24,6 +24,7 @@
  * @chain_mode: chaining mode of the request
  * @encrypt: true to encrypt, false to decrypt
  * @keyslot: key slot to use
+ * @token: token bound to @keyslot
  * @iv: initialisation vector, only read for a mode that carries one. For CTR
  *	this is the initial counter block
  * @src: DMA address of the input buffer
@@ -49,9 +50,10 @@
  * request fails.
  */
 void pfce_msg_aes_pack(struct pfce_mu_ctx *ctx, enum pfce_aes_chain_mode chain_mode,
-		       bool encrypt, u8 keyslot, const u8 *iv, dma_addr_t src,
-		       dma_addr_t dst, u32 len, u32 slot, u8 flag,
-		       struct pfce_status_buf *status_buf, dma_addr_t status_buf_dma)
+		       bool encrypt, u8 keyslot, u32 token, const u8 *iv,
+		       dma_addr_t src, dma_addr_t dst, u32 len, u32 slot,
+		       u8 flag, struct pfce_status_buf *status_buf,
+		       dma_addr_t status_buf_dma)
 {
 	void __iomem *desc = ctx->msg_buf + slot * PFCE_SLOT_SIZE;
 	bool has_iv = chain_mode != PFCE_AES_CHAIN_ECB;
@@ -84,12 +86,19 @@ void pfce_msg_aes_pack(struct pfce_mu_ctx *ctx, enum pfce_aes_chain_mode chain_m
 	iowrite32(src, desc + 0x14);
 	iowrite32(dst, desc + 0x18);
 	/*
-	 * Left out entirely for a mode without an IV: the size in the header
-	 * stops short of these words, so firmware does not read them and
+	 * Left out entirely for a mode without an IV: the token that follows
+	 * moves up to take their place, so firmware does not read them and
 	 * whatever an earlier request left in the slot is not seen.
 	 */
 	if (has_iv)
 		memcpy_toio(desc + 0x1c, iv, PFCE_IV_SZ);
+
+	/*
+	 * The token closes the descriptor, so where it sits depends on whether
+	 * the IV words are there: straight after the output address for ECB,
+	 * after the IV for the chaining modes.
+	 */
+	iowrite32(token, desc + (has_iv ? 0x2c : 0x1c));
 }
 
 /**
@@ -97,6 +106,7 @@ void pfce_msg_aes_pack(struct pfce_mu_ctx *ctx, enum pfce_aes_chain_mode chain_m
  * @ctx: transport context
  * @encrypt: true to encrypt and authenticate, false to verify and decrypt
  * @keyslot: key slot to use
+ * @token: token bound to @keyslot
  * @iv: initialisation vector
  * @ivlen: length of @iv in bytes
  * @src: DMA address of the input buffer
@@ -125,9 +135,9 @@ void pfce_msg_aes_pack(struct pfce_mu_ctx *ctx, enum pfce_aes_chain_mode chain_m
  * request fails, which for GCM includes a tag that does not verify.
  */
 void pfce_msg_gcm_pack(struct pfce_mu_ctx *ctx, bool encrypt, u8 keyslot,
-		       const u8 *iv, u32 ivlen, dma_addr_t src, dma_addr_t dst,
-		       u32 len, dma_addr_t tag, u32 taglen, dma_addr_t aad,
-		       u32 aadlen, u32 slot, u8 flag,
+		       u32 token, const u8 *iv, u32 ivlen, dma_addr_t src,
+		       dma_addr_t dst, u32 len, dma_addr_t tag, u32 taglen,
+		       dma_addr_t aad, u32 aadlen, u32 slot, u8 flag,
 		       struct pfce_status_buf *status_buf,
 		       dma_addr_t status_buf_dma)
 {
@@ -168,6 +178,9 @@ void pfce_msg_gcm_pack(struct pfce_mu_ctx *ctx, bool encrypt, u8 keyslot,
 	 */
 	iowrite32(aadlen, desc + 0x2c);
 	iowrite32(aad, desc + 0x30);
+
+	/* The token closes the descriptor, after the associated data. */
+	iowrite32(token, desc + 0x34);
 }
 
 /**
@@ -175,6 +188,7 @@ void pfce_msg_gcm_pack(struct pfce_mu_ctx *ctx, bool encrypt, u8 keyslot,
  * @ctx: transport context
  * @generate: true to produce a digest, false to verify one
  * @keyslot: slot in the HMAC key cache to use
+ * @token: token bound to @keyslot
  * @hash_algo: hash to compute, one of PFCE_HASH_*
  * @src: DMA address of the input buffer
  * @len: payload length in bytes
@@ -198,7 +212,7 @@ void pfce_msg_gcm_pack(struct pfce_mu_ctx *ctx, bool encrypt, u8 keyslot,
  * request fails, which for a verify includes a digest that does not match.
  */
 void pfce_msg_hmac_pack(struct pfce_mu_ctx *ctx, bool generate, u8 keyslot,
-			u32 hash_algo, dma_addr_t src, u32 len,
+			u32 token, u32 hash_algo, dma_addr_t src, u32 len,
 			dma_addr_t digest, u32 slot, u8 flag,
 			struct pfce_status_buf *status_buf,
 			dma_addr_t status_buf_dma)
@@ -217,6 +231,9 @@ void pfce_msg_hmac_pack(struct pfce_mu_ctx *ctx, bool generate, u8 keyslot,
 	iowrite32(digest, desc + 0x0c);
 	iowrite32(len, desc + 0x10);
 	iowrite32(src, desc + 0x14);
+
+	/* The token closes the descriptor, after the input address. */
+	iowrite32(token, desc + 0x18);
 }
 
 /**
