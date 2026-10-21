@@ -609,7 +609,18 @@ static bool pfce_is_aead(enum pfce_aes_chain_mode chain_mode)
 /* True when it is a hash rather than a cipher of either kind. */
 static bool pfce_is_ahash(enum pfce_aes_chain_mode chain_mode)
 {
-	return chain_mode == PFCE_AES_CHAIN_HMAC;
+	return chain_mode == PFCE_AES_CHAIN_HMAC ||
+	       chain_mode == PFCE_AES_CHAIN_HASH;
+}
+
+/*
+ * True when it is the unkeyed hash. Distinguished from the HMAC one because
+ * such a transform draws on neither key cache: it has no setkey, claims no
+ * slot and is offloaded from the moment it is created.
+ */
+static bool pfce_is_plain_hash(enum pfce_aes_chain_mode chain_mode)
+{
+	return chain_mode == PFCE_AES_CHAIN_HASH;
 }
 
 /*
@@ -1204,7 +1215,12 @@ static bool pfce_stage_one(struct pfce_dev *pfce)
 		pfce->since_irq++;
 	}
 
-	if (pfce_is_ahash(sr->chain_mode)) {
+	if (pfce_is_plain_hash(sr->chain_mode)) {
+		pfce_msg_hash_pack(&pfce->transport.mu, sr->hash_algo,
+				   sr->src_dma, sr->cryptlen, sr->digest_dma,
+				   pfce->batch.slot, flag, sr->status_buf,
+				   sr->status_buf_dma);
+	} else if (pfce_is_ahash(sr->chain_mode)) {
 		pfce_msg_hmac_pack(&pfce->transport.mu, true, sr->key_slot,
 				   sr->hash_algo, sr->src_dma, sr->cryptlen,
 				   sr->digest_dma, pfce->batch.slot, flag,
@@ -1814,7 +1830,8 @@ static int pfce_fallback_ahash_digest(struct ahash_request *req)
 /*
  * Copy the digest firmware produced into the caller's result buffer. The
  * buffer is plain kernel memory rather than a scatterlist, so this is a
- * straight copy once the staging buffer has been synced.
+ * straight copy once the staging buffer has been synced. Shared by the keyed
+ * and unkeyed hashes, which deliver their result the same way.
  */
 static void pfce_hmac_copy_out_digest(struct pfce_dev *pfce,
 				      struct pfce_sw_req *sr)
@@ -2349,6 +2366,16 @@ static int pfce_ahash_cra_init(struct crypto_ahash *tfm)
 		return -EINVAL;
 	}
 
+	/*
+	 * An unkeyed hash has no key to install, so there is nothing for a
+	 * setkey to make valid and the request path's key gate would never
+	 * open. Declare it satisfied here: such a transform is offloadable
+	 * from the moment it is created, and it owns no slot, so the teardown
+	 * path leaves it alone.
+	 */
+	if (pfce_is_plain_hash(ctx->chain_mode))
+		ctx->key_valid = true;
+
 	ctx->fallback_ahash = crypto_alloc_ahash(name, 0, CRYPTO_ALG_ASYNC |
 						 CRYPTO_ALG_NEED_FALLBACK);
 	if (IS_ERR(ctx->fallback_ahash))
@@ -2393,6 +2420,10 @@ static void pfce_ahash_cra_exit(struct crypto_ahash *tfm)
  * built on rather than an AES one, because that is what the API reports to a
  * caller staging a message. They differ only in the digest they produce, which
  * is also what selects the hash in the descriptor.
+ *
+ * The plain hash entries are the same again without a key: the engine computes
+ * an unkeyed digest with a descriptor of its own, so they name no setkey and
+ * are told apart from the HMAC ones by their chaining mode alone.
  */
 static struct pfce_skcipher_alg pfce_driver_algs[] = {
 	{
@@ -2486,6 +2517,48 @@ static struct pfce_skcipher_alg pfce_driver_algs[] = {
 		},
 		.chain_mode = PFCE_AES_CHAIN_HMAC,
 	},
+	{
+		.ahash.base = {
+			.halg = {
+				.base = {
+					.cra_name = "sha256",
+					.cra_driver_name = "sha256-pfce",
+					.cra_blocksize = SHA256_BLOCK_SIZE,
+				},
+				.digestsize = SHA256_DIGEST_SIZE,
+				.statesize = sizeof(struct sha256_state),
+			},
+		},
+		.chain_mode = PFCE_AES_CHAIN_HASH,
+	},
+	{
+		.ahash.base = {
+			.halg = {
+				.base = {
+					.cra_name = "sha384",
+					.cra_driver_name = "sha384-pfce",
+					.cra_blocksize = SHA512_BLOCK_SIZE,
+				},
+				.digestsize = SHA384_DIGEST_SIZE,
+				.statesize = sizeof(struct sha512_state),
+			},
+		},
+		.chain_mode = PFCE_AES_CHAIN_HASH,
+	},
+	{
+		.ahash.base = {
+			.halg = {
+				.base = {
+					.cra_name = "sha512",
+					.cra_driver_name = "sha512-pfce",
+					.cra_blocksize = SHA512_BLOCK_SIZE,
+				},
+				.digestsize = SHA512_DIGEST_SIZE,
+				.statesize = sizeof(struct sha512_state),
+			},
+		},
+		.chain_mode = PFCE_AES_CHAIN_HASH,
+	},
 };
 
 /*
@@ -2560,7 +2633,14 @@ static void pfce_ahash_alg_init(struct pfce_skcipher_alg *t_alg)
 	alg->digest = pfce_ahash_digest;
 	alg->export = pfce_ahash_export;
 	alg->import = pfce_ahash_import;
-	alg->setkey = pfce_hmac_setkey;
+
+	/*
+	 * Only the keyed entries take a key. Leaving this NULL for an unkeyed
+	 * hash is what makes the crypto API report it as such, and what keeps
+	 * a caller from keying a transform that has no slot to put a key in.
+	 */
+	if (!pfce_is_plain_hash(t_alg->chain_mode))
+		alg->setkey = pfce_hmac_setkey;
 
 	t_alg->ahash.op.do_one_request = pfce_ahash_do_one_req;
 }
@@ -2795,9 +2875,9 @@ static int pfce_alloc_sw_ring(struct pfce_dev *pfce)
 			return -ENOMEM;
 
 		/*
-		 * Digest buffer of an HMAC request. Sized for the largest
-		 * digest the engine can produce, so one allocation serves
-		 * every hash it supports.
+		 * Digest buffer of a hash request, keyed or not. Sized for the
+		 * largest digest the engine can produce, so one allocation
+		 * serves every hash it supports.
 		 */
 		sr->digest = dmam_alloc_coherent(pfce->dev, SHA512_DIGEST_SIZE,
 						 &sr->digest_dma, GFP_KERNEL);

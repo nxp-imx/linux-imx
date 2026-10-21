@@ -69,6 +69,17 @@
 #define PFCE_HMAC_SZ		0x18
 
 /*
+ * Plain hash request descriptor. The same shape and size as an HMAC one, and
+ * it differs in exactly one respect: an unkeyed hash names no key, so the flag
+ * word has no key slot field and the whole of its upper half is reserved.
+ *
+ * There is only one command id, because a hash has no direction: it always
+ * writes a digest at the digest address.
+ */
+#define PFCE_HASH		0x80
+#define PFCE_HASH_SZ		0x18
+
+/*
  * Hash algorithm of a request, in the flag word. The field is the one the
  * cipher modes leave at zero to ask for no digest at all.
  */
@@ -81,7 +92,9 @@
  *
  * PFCE_AES_CHAIN_HMAC is not a chaining mode at all, but it names the one
  * other descriptor shape the driver builds, so the request paths can keep
- * deciding everything from this one field.
+ * deciding everything from this one field. PFCE_AES_CHAIN_HASH is the same
+ * shape again without a key, and is kept apart from it because the two differ
+ * in which key cache, if any, a transform draws on.
  */
 enum pfce_aes_chain_mode {
 	PFCE_AES_CHAIN_ECB,
@@ -89,6 +102,7 @@ enum pfce_aes_chain_mode {
 	PFCE_AES_CHAIN_CTR,
 	PFCE_AES_CHAIN_GCM,
 	PFCE_AES_CHAIN_HMAC,
+	PFCE_AES_CHAIN_HASH,
 };
 
 /*
@@ -139,6 +153,10 @@ void pfce_msg_gcm_pack(struct pfce_mu_ctx *ctx, bool encrypt, u8 keyslot,
 void pfce_msg_hmac_pack(struct pfce_mu_ctx *ctx, bool generate, u8 keyslot,
 			u32 hash_algo, dma_addr_t src, u32 len,
 			dma_addr_t digest, u32 slot, u8 flag,
+			struct pfce_status_buf *status_buf,
+			dma_addr_t status_buf_dma);
+void pfce_msg_hash_pack(struct pfce_mu_ctx *ctx, u32 hash_algo, dma_addr_t src,
+			u32 len, dma_addr_t digest, u32 slot, u8 flag,
 			struct pfce_status_buf *status_buf,
 			dma_addr_t status_buf_dma);
 void pfce_msg_set_irq(struct pfce_mu_ctx *ctx, u32 slot);
