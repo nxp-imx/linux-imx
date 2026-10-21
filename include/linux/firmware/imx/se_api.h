@@ -72,16 +72,40 @@ struct pfce_fw_info {
 #define PFCE_HMAC_KEY_MAX		0x80
 
 /*
+ * Key cache a slot belongs to, as named in an unload request. The two caches
+ * are independent banks, so a slot number only means something together with
+ * the cache it came from.
+ */
+#define PFCE_KEY_TYPE_AES		0U
+#define PFCE_KEY_TYPE_HMAC		1U
+
+/**
+ * struct pfce_key_ref - what the engine returns when a key is loaded
+ * @slot: key cache slot firmware allocated for the key
+ * @token: token firmware minted for @slot
+ *
+ * Firmware chooses the slot rather than taking one named by the caller, and
+ * binds a random token to it. Both have to be presented together on every
+ * later request that uses the key, so they are kept and passed around as one
+ * value.
+ */
+struct pfce_key_ref {
+	u32 slot;
+	u32 token;
+};
+
+/*
  * Control messages of the PFCE crypto service. The handle is the one
  * imx_get_se_data_info() returns for the interface that service runs on.
  */
 int pfce_msg_service_open(void *se_data);
 void pfce_msg_service_close(void *se_data);
 int pfce_msg_get_info(void *se_data, struct pfce_fw_info *info);
-int pfce_msg_load_key(void *se_data, u32 keyslot, const u8 *key,
-		      unsigned int keylen);
-int pfce_msg_load_hmac_key(void *se_data, u32 keyslot, u32 hash_algo,
-			   const u8 *key, unsigned int keylen);
+int pfce_msg_load_key(void *se_data, const u8 *key, unsigned int keylen,
+		      struct pfce_key_ref *ref);
+int pfce_msg_load_hmac_key(void *se_data, u32 hash_algo, const u8 *key,
+			   unsigned int keylen, struct pfce_key_ref *ref);
+int pfce_msg_unload_key(void *se_data, u32 keyslot, u32 key_type);
 int pfce_msg_push(void *se_data, u8 mask, u32 *last_id);
 
 #endif /* CONFIG_CRYPTO_DEV_PFCE */
