@@ -1867,6 +1867,7 @@ static int v4l2_enc_open(struct file *filp)
 	if (vsi_alloc_dma(ctx->dev->dev, &ctx->custom_qp_map) < 0) {
 		v4l2_klog(LOGLVL_ERROR,  "alloc custom qp map size %zu failed\n",
 			  ctx->custom_qp_map.size);
+		ret = -ENOMEM;
 		goto err_alloc;
 	}
 
@@ -1876,6 +1877,7 @@ static int v4l2_enc_open(struct file *filp)
 	if (vsi_alloc_dma(ctx->dev->dev, &ctx->zero_qp_map) < 0) {
 		v4l2_klog(LOGLVL_ERROR,  "alloc custom qp map size %zu failed\n",
 			  ctx->zero_qp_map.size);
+		ret = -ENOMEM;
 		goto err_alloc;
 	}
 
