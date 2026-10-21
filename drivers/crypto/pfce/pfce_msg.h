@@ -16,8 +16,13 @@
 #define PFCE_VERSION	0x02
 #define PFCE_TAG	0x1B
 
-/* Key slots the PFCE crypto engine provides. */
-#define PFCE_MAX_KEY_SLOTS		8U
+/*
+ * Key slots each PFCE key cache provides. The AES and HMAC caches are
+ * independent banks of this depth. Firmware allocates from them, so this is
+ * only the bound on a slot number it can return, not a count the driver hands
+ * out from.
+ */
+#define PFCE_MAX_KEY_SLOTS		64U
 
 /*
  * Status byte the PFCE firmware reports. It is returned in the first response
@@ -40,25 +45,31 @@
  * length and the address of the additional authenticated data, and it reuses
  * the digest word of the shared prefix as the address of the authentication
  * tag.
+ *
+ * Every one of them ends with the token of the key slot it names, so each is
+ * one word longer than the fields above it would suggest. The engine rejects a
+ * request whose token does not match the one it minted for that slot, which is
+ * what stops a slot being used by anything that did not load it.
  */
 #define PFCE_ECB_ENC		0x60
 #define PFCE_ECB_DEC		0x61
-#define PFCE_ECB_SZ		0x1C
+#define PFCE_ECB_SZ		0x20
 #define PFCE_CBC_ENC		0x64
 #define PFCE_CBC_DEC		0x65
-#define PFCE_CBC_SZ		0x2C
+#define PFCE_CBC_SZ		0x30
 #define PFCE_CTR_ENC		0x6C
 #define PFCE_CTR_DEC		0x6D
-#define PFCE_CTR_SZ		0x2C
+#define PFCE_CTR_SZ		0x30
 #define PFCE_GCM_ENC		0x68
 #define PFCE_GCM_DEC		0x69
-#define PFCE_GCM_SZ		0x34
+#define PFCE_GCM_SZ		0x38
 #define PFCE_IV_SZ		0x10
 
 /*
  * HMAC request descriptors. Shorter than any of the cipher ones: an HMAC
  * request names one input buffer and the place to put the digest, so it stops
- * after the input address and carries neither an output buffer nor an IV.
+ * after the input address and carries neither an output buffer nor an IV. The
+ * token of the key slot follows, as it does for the cipher modes.
  *
  * Generate writes the digest at the digest address. Verify reads the expected
  * digest from there instead and reports the comparison through the status
@@ -66,7 +77,7 @@
  */
 #define PFCE_HMAC_GEN		0x88
 #define PFCE_HMAC_VRFY		0x89
-#define PFCE_HMAC_SZ		0x18
+#define PFCE_HMAC_SZ		0x1C
 
 /*
  * Plain hash request descriptor. The same shape and size as an HMAC one, and
@@ -131,6 +142,14 @@ enum pfce_aes_chain_mode {
 #define PFCE_EINFO_VERIFY_FAILED	0x60
 
 /*
+ * Error class reported when the token presented with a request does not match
+ * the one firmware minted for the slot it names. Also reported for every later
+ * use of a slot firmware wiped after repeated mismatches, so it is terminal
+ * for the key rather than something to retry.
+ */
+#define PFCE_EINFO_TOKEN_MISMATCH	0x42
+
+/*
  * Flag bits in descriptor word 2:
  *   bit0 raise the completion doorbell when this request finishes
  *   bit1 pop the request from the engine FIFO when it finishes
@@ -141,17 +160,18 @@ enum pfce_aes_chain_mode {
 #define PFCE_FLAG_POP_IRQ	(PFCE_FLAG_POP | PFCE_FLAG_IRQ)
 
 void pfce_msg_aes_pack(struct pfce_mu_ctx *ctx, enum pfce_aes_chain_mode, bool encrypt,
-		       u8 keyslot, const u8 *iv, dma_addr_t src, dma_addr_t dst, u32 len,
-		       u32 slot, u8 flag, struct pfce_status_buf *status_buf,
+		       u8 keyslot, u32 token, const u8 *iv, dma_addr_t src,
+		       dma_addr_t dst, u32 len, u32 slot, u8 flag,
+		       struct pfce_status_buf *status_buf,
 		       dma_addr_t status_buf_dma);
 void pfce_msg_gcm_pack(struct pfce_mu_ctx *ctx, bool encrypt, u8 keyslot,
-		       const u8 *iv, u32 ivlen, dma_addr_t src, dma_addr_t dst,
-		       u32 len, dma_addr_t tag, u32 taglen, dma_addr_t aad,
-		       u32 aadlen, u32 slot, u8 flag,
+		       u32 token, const u8 *iv, u32 ivlen, dma_addr_t src,
+		       dma_addr_t dst, u32 len, dma_addr_t tag, u32 taglen,
+		       dma_addr_t aad, u32 aadlen, u32 slot, u8 flag,
 		       struct pfce_status_buf *status_buf,
 		       dma_addr_t status_buf_dma);
 void pfce_msg_hmac_pack(struct pfce_mu_ctx *ctx, bool generate, u8 keyslot,
-			u32 hash_algo, dma_addr_t src, u32 len,
+			u32 token, u32 hash_algo, dma_addr_t src, u32 len,
 			dma_addr_t digest, u32 slot, u8 flag,
 			struct pfce_status_buf *status_buf,
 			dma_addr_t status_buf_dma);
