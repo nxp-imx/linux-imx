@@ -208,6 +208,30 @@ static const struct regmap_config ox03c10_sensor_regmap_cfg = {
 	.cache_type = REGCACHE_RBTREE,
 };
 
+static const struct ox03c10_reg ox03c10_1920x1280_regs[] = {
+	/* array window: X 0..1951, Y 4..1291 */
+	{ 0x3803, 0x04 }, { 0x3806, 0x05 }, { 0x3807, 0x0b },
+	/* HTS: 1506, VTS: 686 double rows */
+	{ 0x380c, 0x05 }, { 0x380d, 0xe2 }, { 0x384c, 0x02 }, { 0x384d, 0xf1 }, { 0x388c, 0x02 },
+	{ 0x388d, 0xf1 }, { 0x380e, 0x02 }, { 0x380f, 0xae },
+	/* FSIN */
+	{ 0x3827, 0x08 }, { 0x3836, 0x1f }, { 0x3837, 0x40 }, { 0x3883, 0x8a },
+	/* Statistic engine control registers */
+	{ 0x6007, 0x04 }, { 0x6008, 0x05 }, { 0x6009, 0x02 },
+};
+
+static const struct ox03c10_reg ox03c10_1920x1080_regs[] = {
+	/* array window: X 0..1951, Y 104..1191 */
+	{ 0x3803, 0x68 }, { 0x3806, 0x04 }, { 0x3807, 0xa7 },
+	/* HTS: 1736, VTS: 595 double rows */
+	{ 0x380c, 0x06 }, { 0x380d, 0xc8 }, { 0x384c, 0x03 }, { 0x384d, 0x39 }, { 0x388c, 0x03 },
+	{ 0x388d, 0x68 }, { 0x380e, 0x02 }, { 0x380f, 0x53 },
+	/* FSIN */
+	{ 0x3827, 0x29 }, { 0x3836, 0x00 }, { 0x3837, 0x02 }, { 0x3883, 0x2a },
+	/* Statistic engine control registers */
+	{ 0x6007, 0x68 }, { 0x6008, 0x04 }, { 0x6009, 0x9e },
+};
+
 static struct ox03c10_mode ox03c10_modes[] = {
 	{
 		.width = OX03C10_PIXEL_ARRAY_WIDTH,
@@ -221,19 +245,27 @@ static struct ox03c10_mode ox03c10_modes[] = {
 			.width = 1920,
 			.height = 1280,
 		},
+		.regs = ox03c10_1920x1280_regs,
+		.num_regs = ARRAY_SIZE(ox03c10_1920x1280_regs),
 	},
 	{
 		.width = 1920,
 		.height = 1082,
-		.hts = 2186,
-		.vts = 1372,
+		/*
+		 * HTS register is 1736 SCLK cycles. Converted to pixels, at the same 90MHz pixel
+		 * rate as the 1920x1280 mode: 1736 * 2186 / 1506.
+		 */
+		.hts = 2520,
+		.vts = 1190,
 		.fps = 30,
 		.crop = {
 			.left = 8,
-			.top = 104,
+			.top = 4,
 			.width = 1920,
 			.height = 1080,
 		},
+		.regs = ox03c10_1920x1080_regs,
+		.num_regs = ARRAY_SIZE(ox03c10_1920x1080_regs),
 	},
 };
 
@@ -1206,8 +1238,15 @@ EXPORT_SYMBOL(ox03c10_streaming_start);
 
 int ox03c10_set_mode(struct ox03c10 *sensor, const struct ox03c10_mode *mode)
 {
+	unsigned int i;
 	int ret;
 	u8 buf[4];
+
+	for (i = 0; i < mode->num_regs; i++) {
+		ret = regmap_write(sensor->rmap, mode->regs[i].addr, mode->regs[i].val);
+		if (ret)
+			return ret;
+	}
 
 	buf[0] = (mode->crop.left >> 8) & 0xff;
 	buf[1] = mode->crop.left & 0xff;

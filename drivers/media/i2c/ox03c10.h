@@ -61,6 +61,8 @@ struct ox03c10 {
 /* V4L2_CID_EXPOSURE maximum is VTS minus this margin, in rows */
 #define OX03C10_EXPOSURE_MAX_MARGIN	24
 
+struct ox03c10_reg;
+
 struct ox03c10_mode {
 	u32 width;
 	u32 height;
@@ -68,6 +70,8 @@ struct ox03c10_mode {
 	u32 vts;
 	u16 fps;
 	struct v4l2_rect crop;
+	const struct ox03c10_reg *regs;
+	unsigned int num_regs;
 };
 
 int ox03c10_v4l2_controls_init(struct ox03c10 *ox03c10);
