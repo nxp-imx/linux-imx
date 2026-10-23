@@ -625,6 +625,8 @@
 #define   BPP8DBL2					  BIT(6)
 #define   BPP8DBL3					  BIT(7)
 #define MAX96724_BACKTOP0_22				  0x0415
+/* BACKTOP0_22/25/28/31 share the same DPLL fields layout: 0 <= phy < 4 */
+#define MAX96724_BACKTOP0_PHY_DPLL(phy)			  (MAX96724_BACKTOP0_22 + (phy) * 0x3)
 #define   PHY0_CSI_TX_DPLL_PREDEF_FREQ_MASK		  GENMASK(4, 0)
 #define   PHY0_CSI_TX_DPLL_PREDEF_FREQ_SHIFT		  0
 #define   PHY0_CSI_TX_DPLL_FB_FRACTION_PREDEF_EN	  BIT(5)
@@ -1431,7 +1433,11 @@
 #define MAX96724_MIPI_TX_MODE(pipe)			  (0x0901 + (pipe) * 0x40)
 #define MAX96724_MIPI_TX_STATUS(pipe)			  (0x0902 + (pipe) * 0x40)
 #define MAX96724_MIPI_TX_DESKEW_INIT(pipe)		  (0x0903 + (pipe) * 0x40)
+#define   DESKEW_INIT_WIDTH_MASK			  GENMASK(2, 0)
+#define   AUTO_INIT_DESKEW_EN				  BIT(7)
 #define MAX96724_MIPI_TX_DESKEW_PER(pipe)		  (0x0904 + (pipe) * 0x40)
+#define   DESKEW_PER_WIDTH_MASK				  GENMASK(2, 0)
+#define   AUTO_PER_DESKEW_EN				  BIT(7)
 #define MAX96724_MIPI_TX_CSI2_T_PRE(pipe)		  (0x0905 + (pipe) * 0x40)
 #define MAX96724_MIPI_TX_CSI2_T_POST(pipe)		  (0x0906 + (pipe) * 0x40)
 #define MAX96724_MIPI_TX_CSI2_TX_GAP(pipe)		  (0x0907 + (pipe) * 0x40)
@@ -1944,5 +1950,9 @@
 #define   BACKTOP2_CPHY_MODE_OVRD			  BIT(5)
 #define   BACKTOP3_CPHY_MODE_OVRD			  BIT(6)
 #define   BACKTOP4_CPHY_MODE_OVRD			  BIT(7)
+
+/* DPLL: 0 <= phy < 4 */
+#define MAX96724_DPLL_0(phy)				  (0x1c00 + (phy) * 0x100)
+#define   DPLL_SOFT_RST_N				  BIT(0)
 
 #endif /* _MAX96724_REGS_H_ */

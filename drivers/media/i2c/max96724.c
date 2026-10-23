@@ -5,6 +5,7 @@
  * Copyright 2024 NXP
  *
  */
+#include <linux/bitfield.h>
 #include <linux/i2c.h>
 #include <linux/i2c-mux.h>
 #include <linux/of_gpio.h>
@@ -33,6 +34,10 @@
 #define MAX96724_SRC_PAD		4
 
 #define MAX96724_XTAL_CLOCK		25000000ULL
+
+#define MAX96724_DEFAULT_LINK_FREQ	750000000LL
+#define MAX96724_DPLL_FREQ_STEP		100000000ULL
+#define MAX96724_DESKEW_MIN_RATE	1500000000ULL
 
 static const char *const max96724_supplies[] = {
 	"v1p8",	 /* 1.8V supply */
@@ -114,6 +119,7 @@ struct max96724_priv {
 	struct mutex lock;
 
 	int csi2_data_lanes[MAX96724_N_SOURCES];
+	s64 csi2_link_freq[MAX96724_N_SOURCES];
 	unsigned int csi2_video_pipe_mask[MAX96724_N_SOURCES];
 
 	int enable_count;
@@ -237,7 +243,7 @@ static const struct regmap_config max96724_regmap_cfg = {
 	.reg_bits = 16,
 	.val_bits = 8,
 
-	.max_register = MAX96724_TUN_DET_CPHY_DET,
+	.max_register = MAX96724_DPLL_0(3),
 	.writeable_reg = max96724_writable_register,
 	.volatile_reg = max96724_volatile_reg,
 
@@ -438,12 +444,14 @@ static int max96724_dt_parse_source_ep(struct max96724_priv *priv, struct device
 		.bus_type = V4L2_MBUS_CSI2_DPHY
 	};
 	int csi_port;
+	u64 dpll_steps;
+	u32 rem;
 	int ret;
 
 	if (ep->id < 4)
 		return 0;
 
-	ret = v4l2_fwnode_endpoint_parse(of_fwnode_handle(node), &vep);
+	ret = v4l2_fwnode_endpoint_alloc_parse(of_fwnode_handle(node), &vep);
 	if (ret) {
 		of_node_put(node);
 		return ret;
@@ -453,17 +461,34 @@ static int max96724_dt_parse_source_ep(struct max96724_priv *priv, struct device
 
 	if (csi_port > 1) {
 		dev_err(dev, "Wrong CSI port, deserializer has only 2 ports.\n");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto free_vep;
 	}
 
 	priv->csi2_data_lanes[csi_port] = vep.bus.mipi_csi2.num_data_lanes;
 
 	if (priv->csi2_data_lanes[csi_port] != 2 && priv->csi2_data_lanes[csi_port] != 4) {
 		dev_err(dev, "Only 2 or 4 lanes are supported.");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto free_vep;
 	}
 
-	return 0;
+	priv->csi2_link_freq[csi_port] = vep.nr_of_link_frequencies ?
+					 vep.link_frequencies[0] : MAX96724_DEFAULT_LINK_FREQ;
+
+	/* The DPLL is programmed in 100Mbps steps, max 31 steps */
+	dpll_steps = div_u64_rem(priv->csi2_link_freq[csi_port] * 2, MAX96724_DPLL_FREQ_STEP,
+				 &rem);
+	if (!dpll_steps || rem ||
+	    dpll_steps > FIELD_MAX(PHY0_CSI_TX_DPLL_PREDEF_FREQ_MASK)) {
+		dev_err(dev, "Unsupported link frequency %lld\n", priv->csi2_link_freq[csi_port]);
+		ret = -EINVAL;
+	}
+
+free_vep:
+	v4l2_fwnode_endpoint_free(&vep);
+
+	return ret;
 }
 
 static int max96724_dt_parse_sink_ep(struct max96724_priv *priv, struct device_node *node,
@@ -676,9 +701,18 @@ static int __maybe_unused max96724_gmsl_speed_set(struct max96724_priv *priv,
 	return ret ? -EIO : 0;
 }
 
+/*
+ * CSI-2 port A is driven by PHY1 and CSI-2 port B by PHY2, both in 2-lane and 4-lane mode. The PHY
+ * pairs (PHY0/PHY1 and PHY2/PHY3) are always combined (2x4 mode), so that the port clock lane is
+ * used. In 2-lane mode, only the first 2 data lanes of the port are active.
+ */
+static int max96724_csi_port_to_phy(int csi_port)
+{
+	return csi_port == 0 ? 1 : 2;
+}
+
 static int max96724_assign_pipe_to_mipi_ctrl(struct max96724_priv *priv, int pipe)
 {
-	int ctrl_sel = 0;
 	int csi_out_port = 0;
 	int i;
 
@@ -689,14 +723,8 @@ static int max96724_assign_pipe_to_mipi_ctrl(struct max96724_priv *priv, int pip
 		}
 	}
 
-	/* in 2x4 lane mode, CSI-2 port A's master is PHY1 and CSI-2 port B's master is PHY2*/
-	if (priv->csi2_data_lanes[csi_out_port] == 4)
-		ctrl_sel = csi_out_port == 0 ? 1 : 2;
-	else
-		ctrl_sel = pipe;
-
 	return regmap_update_bits(priv->rmap, MAX96724_MIPI_PHY_MIPI_CTRL_SEL, 0x3 << pipe * 2,
-				  ctrl_sel << pipe * 2);
+				  max96724_csi_port_to_phy(csi_out_port) << pipe * 2);
 }
 
 static int max96724_pipe_setup(struct max96724_priv *priv, int pipe,
@@ -706,6 +734,7 @@ static int max96724_pipe_setup(struct max96724_priv *priv, int pipe,
 	struct v4l2_mbus_framefmt *format;
 	const struct max96724_format_info *info = NULL;
 	int csi_port = (priv->csi2_video_pipe_mask[0] & BIT(pipe)) ? 0 : 1;
+	int phy = max96724_csi_port_to_phy(csi_port);
 	u8 pos_shift;
 
 	format = v4l2_subdev_state_get_format(state, pipe, 0);
@@ -732,60 +761,65 @@ static int max96724_pipe_setup(struct max96724_priv *priv, int pipe,
 	ret |= regmap_update_bits(priv->rmap, MAX96724_VIDEO_PIPE_SEL_VIDEO_PIPE_EN,
 				  BIT(pipe), BIT(pipe));
 
-	ret |= regmap_update_bits(priv->rmap, MAX96724_MIPI_TX_10(csi_port == 0 ? 1 : 2),
+	ret |= regmap_update_bits(priv->rmap, MAX96724_MIPI_TX_10(phy),
 			CSI2_LANE_CNT_MASK,
 			(priv->csi2_data_lanes[csi_port] - 1) << CSI2_LANE_CNT_SHIFT);
 
-	/* Disable diskew */
-	ret |= regmap_write(priv->rmap, MAX96724_MIPI_TX_DESKEW_INIT(csi_port == 0 ? 1 : 2), 0x07);
-	ret |= regmap_write(priv->rmap, MAX96724_MIPI_TX_DESKEW_PER(csi_port == 0 ? 1 : 2), 0x01);
-
 	ret |= max96724_assign_pipe_to_mipi_ctrl(priv, pipe);
+
+	/* in tunnel mode, the MIPI controller is selected by TUN_DEST instead of MIPI_CTRL_SEL */
+	ret |= regmap_update_bits(priv->rmap, MAX96724_MIPI_TX_57(pipe), TUN_DEST_MASK,
+				  phy << TUN_DEST_SHIFT);
 
 	return ret ? -EIO : 0;
 }
 
 static int max96724_dphy_config(struct max96724_priv *priv)
 {
-	int i;
-	struct dphy_setting {
-		int port_a_lanes;
-		int port_b_lanes;
-		u8 setting;
-	} dphy_settings[] = {
-		{.port_a_lanes = 4, .port_b_lanes = 4, .setting = PHY_2X4},
-		{.port_a_lanes = 4, .port_b_lanes = 2, .setting = PHY_1X4A_22},
-		{.port_a_lanes = 4, .port_b_lanes = 0, .setting = PHY_2X4},
-		{.port_a_lanes = 2, .port_b_lanes = 4, .setting = PHY_1X4B_22},
-		{.port_a_lanes = 2, .port_b_lanes = 2, .setting = PHY_4X2},
-		{.port_a_lanes = 2, .port_b_lanes = 0, .setting = PHY_4X2},
-		{.port_a_lanes = 0, .port_b_lanes = 4, .setting = PHY_2X4},
-		{.port_a_lanes = 0, .port_b_lanes = 2, .setting = PHY_4X2},
-	};
+	int i, phy, ret;
+	u64 rate;
 
-	for (i = 0; i < ARRAY_SIZE(dphy_settings); i++) {
-		if (priv->csi2_data_lanes[0] == dphy_settings[i].port_a_lanes &&
-		    priv->csi2_data_lanes[1] == dphy_settings[i].port_b_lanes) {
-			regmap_write(priv->rmap, MAX96724_MIPI_PHY_0, dphy_settings[i].setting);
-			break;
-		}
-	}
+	ret = regmap_write(priv->rmap, MAX96724_MIPI_PHY_0, PHY_2X4);
 
-	if (i == ARRAY_SIZE(dphy_settings))
-		return -EINVAL;
+	/* default lane mapping and normal polarities */
+	ret |= regmap_write(priv->rmap, MAX96724_MIPI_PHY_3, 0xE4);
+	ret |= regmap_write(priv->rmap, MAX96724_MIPI_PHY_4, 0xE4);
+	ret |= regmap_write(priv->rmap, MAX96724_MIPI_PHY_5, 0x0);
+	ret |= regmap_write(priv->rmap, MAX96724_MIPI_PHY_6, 0x0);
 
 	for (i = 0; i < MAX96724_N_SOURCES; i++) {
-		/* map the d-phy lanes */
-		if (priv->csi2_data_lanes[i] == 4)
-			regmap_write(priv->rmap, MAX96724_MIPI_PHY_4 + i, 0xE4);
-		else if (priv->csi2_data_lanes[i] == 2)
-			regmap_write(priv->rmap, MAX96724_MIPI_PHY_4 + i, 0x44);
+		if (!priv->csi2_data_lanes[i])
+			continue;
 
-		/* map the polarities */
-		regmap_write(priv->rmap, MAX96724_MIPI_PHY_5 + i, 0x0); /* normal polarities */
+		phy = max96724_csi_port_to_phy(i);
+		rate = priv->csi2_link_freq[i] * 2;
+
+		/*
+		 * Initial deskew calibration is required above 1.5Gbps/lane. The periodic deskew
+		 * calibration is kept disabled, as it causes PHY and packet errors on the i.MX952
+		 * CSI-2 receiver.
+		 */
+		if (rate > MAX96724_DESKEW_MIN_RATE) {
+			ret |= regmap_write(priv->rmap, MAX96724_MIPI_TX_DESKEW_INIT(phy),
+					    AUTO_INIT_DESKEW_EN |
+					    FIELD_PREP(DESKEW_INIT_WIDTH_MASK, 0x7));
+			ret |= regmap_write(priv->rmap, MAX96724_MIPI_TX_DESKEW_PER(phy), 0x0);
+		} else {
+			ret |= regmap_write(priv->rmap, MAX96724_MIPI_TX_DESKEW_INIT(phy), 0x0);
+			ret |= regmap_write(priv->rmap, MAX96724_MIPI_TX_DESKEW_PER(phy), 0x0);
+		}
+
+		/* program the DPLL frequency, in 100Mbps steps, while the DPLL is in reset */
+		ret |= regmap_clear_bits(priv->rmap, MAX96724_DPLL_0(phy), DPLL_SOFT_RST_N);
+		ret |= regmap_update_bits(priv->rmap, MAX96724_BACKTOP0_PHY_DPLL(phy),
+					  PHY0_CSI_TX_DPLL_PREDEF_FREQ_MASK,
+					  div_u64(rate, MAX96724_DPLL_FREQ_STEP));
+		ret |= regmap_set_bits(priv->rmap, MAX96724_BACKTOP0_PHY_DPLL(phy),
+				       PHY0_CSI_TX_DPLL_FB_FRACTION_PREDEF_EN);
+		ret |= regmap_set_bits(priv->rmap, MAX96724_DPLL_0(phy), DPLL_SOFT_RST_N);
 	}
 
-	return 0;
+	return ret ? -EIO : 0;
 }
 
 static int max96724_phy_enable(struct max96724_priv *priv, bool en)
@@ -795,8 +829,8 @@ static int max96724_phy_enable(struct max96724_priv *priv, bool en)
 	int ret;
 
 	for (i = 0; i < MAX96724_N_SOURCES; i++)
-		phy_en |= (priv->csi2_data_lanes[i] == 4 ? 0x3 :
-			   priv->csi2_data_lanes[i] == 2 ? (i == 0 ? 0x2 : 0x1) : 0) << (2 * i);
+		if (priv->csi2_data_lanes[i])
+			phy_en |= 0x3 << (2 * i);
 
 	ret = regmap_update_bits(priv->rmap, MAX96724_MIPI_PHY_2,
 				 PHY_STDBY_N_MASK, en ? phy_en << PHY_STDBY_N_SHIFT : 0);
@@ -844,6 +878,7 @@ static int max96724_fsync_set(struct max96724_priv *priv)
 /* V4L2 stuff */
 static const struct media_entity_operations max96724_v4l2_media_ops = {
 	.link_validate = v4l2_subdev_link_validate,
+	.get_fwnode_pad = v4l2_subdev_get_fwnode_pad_1_to_1,
 };
 
 static int max96724_s_ctrl(struct v4l2_ctrl *ctrl)
@@ -1364,9 +1399,7 @@ static int max96724_v4l2_init(struct max96724_priv *priv)
 	int ret, i;
 	struct device *dev = &priv->client->dev;
 	struct v4l2_subdev *sd = &priv->sd;
-	static const s64 link_freq[] = {
-		750000000UL,
-	};
+	int csi_port = priv->csi2_data_lanes[0] ? 0 : 1;
 
 	v4l2_i2c_subdev_init(sd, priv->client, &max96724_v4l2_ops);
 	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE | V4L2_SUBDEV_FL_STREAMS;
@@ -1385,7 +1418,7 @@ static int max96724_v4l2_init(struct max96724_priv *priv)
 					       V4L2_CID_PIXEL_RATE, 1, INT_MAX, 1, 50000000);
 
 	priv->link_freq_ctrl = v4l2_ctrl_new_int_menu(&priv->ctrl_handler, NULL, V4L2_CID_LINK_FREQ,
-						      ARRAY_SIZE(link_freq) - 1, 0, link_freq);
+						      0, 0, &priv->csi2_link_freq[csi_port]);
 	if (priv->link_freq_ctrl)
 		priv->link_freq_ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
