@@ -82,6 +82,11 @@ properties:
             properties:
               data-lanes: true
 
+              link-frequencies:
+                description:
+                  CSI-2 link frequency. The data rate per lane (twice the link frequency) must
+                  be a multiple of 100Mbps. Defaults to 750MHz if not specified.
+                maxItems: 1
             required:
               - data-lanes
 
