@@ -58,6 +58,9 @@ struct ox03c10 {
 #define OX03C10_PIXEL_ARRAY_WIDTH	1920
 #define OX03C10_PIXEL_ARRAY_HEIGHT	1282 /* first 2 lines is embedded data */
 
+/* V4L2_CID_EXPOSURE maximum is VTS minus this margin, in rows */
+#define OX03C10_EXPOSURE_MAX_MARGIN	24
+
 struct ox03c10_mode {
 	u32 width;
 	u32 height;
