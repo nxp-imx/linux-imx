@@ -1098,7 +1098,7 @@ int ox03c10_v4l2_controls_init(struct ox03c10 *sensor)
 		return ret;
 	}
 
-	exposure_max = sensor->cur_mode->vts - 24;
+	exposure_max = sensor->cur_mode->vts - OX03C10_EXPOSURE_MAX_MARGIN;
 	v4l2_ctrl_new_std(ctrl_handler, &ox03c10_ctrl_ops, V4L2_CID_EXPOSURE, OX03C10_EXPOSURE_MIN,
 			  exposure_max, 1, OX03C10_EXPOSURE_MIN);
 	sensor->exposure_input = OX03C10_EXPOSURE_MIN;

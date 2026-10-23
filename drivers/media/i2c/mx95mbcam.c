@@ -188,6 +188,7 @@ static int mx95mbcam_set_fmt(struct v4l2_subdev *sd,
 	struct ox03c10 *sensor = priv->sensor;
 	struct v4l2_mbus_framefmt *framefmt;
 	const struct ox03c10_mode *mode;
+	struct v4l2_ctrl *exposure;
 	u16 hblank, vblank;
 
 	if (format->pad)
@@ -209,6 +210,12 @@ static int mx95mbcam_set_fmt(struct v4l2_subdev *sd,
 	vblank = mode->vts - mode->height;
 	__v4l2_ctrl_modify_range(sensor->vblank, vblank, vblank, 1, vblank);
 	__v4l2_ctrl_s_ctrl(sensor->vblank, vblank);
+
+	exposure = v4l2_ctrl_find(sd->ctrl_handler, V4L2_CID_EXPOSURE);
+	if (exposure)
+		__v4l2_ctrl_modify_range(exposure, exposure->minimum,
+					 mode->vts - OX03C10_EXPOSURE_MAX_MARGIN, 1,
+					 exposure->default_value);
 
 	ox03c10_set_mode(sensor, mode);
 
