@@ -610,6 +610,7 @@ def define_imx8mp():
         # Strip modules already in initramfs to avoid duplication
         vendor_boot_modules_load = ":imx8mp_initramfs",
         fs_type = "erofs",
+        build_flatten = True,
     )
 
     # vendor_dlkm.img (powersave) - includes _IMX8MP_VENDOR_DLKM_MODULES + _IMX8MP_POWERSAVE_MODULES
@@ -623,6 +624,7 @@ def define_imx8mp():
         # Strip modules already in initramfs to avoid duplication
         vendor_boot_modules_load = ":imx8mp_initramfs",
         fs_type = "erofs",
+        build_flatten = True,
     )
 
     # ==========================================================================

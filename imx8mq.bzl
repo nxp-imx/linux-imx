@@ -457,6 +457,7 @@ def define_imx8mq():
         # Strip modules already in initramfs to avoid duplication
         vendor_boot_modules_load = ":imx8mq_initramfs",
         fs_type = "erofs",
+        build_flatten = True,
     )
 
     # ==========================================================================

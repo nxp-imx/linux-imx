@@ -656,6 +656,7 @@ def define_imx952():
         # Strip modules already in initramfs to avoid duplication
         vendor_boot_modules_load = ":imx952_initramfs",
         fs_type = "erofs",
+        build_flatten = True,
     )
 
     # vendor_dlkm.img (mesa) - contains recovery + vendor dlkm + Mesa GPU modules
@@ -669,6 +670,7 @@ def define_imx952():
         # Strip modules already in initramfs to avoid duplication
         vendor_boot_modules_load = ":imx952_initramfs",
         fs_type = "erofs",
+        build_flatten = True,
     )
 
     # ==========================================================================

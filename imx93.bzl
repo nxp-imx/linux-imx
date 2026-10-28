@@ -277,6 +277,7 @@ def define_imx93():
         # Explicit load order matching _IMX93_VENDOR_DLKM_MODULES
         modules_load = ":imx93_vendor_dlkm_modules_load_order",
         fs_type = "erofs",
+        build_flatten = True,
     )
 
     # ==========================================================================
