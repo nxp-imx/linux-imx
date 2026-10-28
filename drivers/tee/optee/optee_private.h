@@ -138,6 +138,7 @@ struct optee_pcpu {
  * @notif_pcpu_wq	workqueue for per cpu asynchronous notification or NULL
  * @notif_pcpu_work	work for per cpu asynchronous notification
  * @notif_cpuhp_state   CPU hotplug state assigned for pcpu interrupt management
+ * @pin_cpu		keep each call/RPC loop on one CPU (i.MX9 ELE MU)
  */
 struct optee_smc {
 	optee_invoke_fn *invoke_fn;
@@ -148,6 +149,7 @@ struct optee_smc {
 	struct workqueue_struct *notif_pcpu_wq;
 	struct work_struct notif_pcpu_work;
 	unsigned int notif_cpuhp_state;
+	bool pin_cpu;
 };
 
 /**
