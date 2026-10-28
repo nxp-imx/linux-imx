@@ -13,16 +13,6 @@
 /delete-node/ &tpm4;
 
 / {
-	reg_vexp_3v3: regulator-vexp-3v3 {
-		compatible = "regulator-fixed";
-		regulator-name = "VEXP_3V3";
-		regulator-min-microvolt = <3300000>;
-		regulator-max-microvolt = <3300000>;
-		gpio = <&pcal6524 2 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
-		regulator-always-on;
-	};
-
 	reg_mt9m114_dovdd: regulator-mt9m114-dovdd {
 		compatible = "regulator-fixed";
 		regulator-name = "mt9m114-dovdd";
@@ -164,6 +154,7 @@
 		reg = <0x70>;
 		gpio-controller;
 		#gpio-cells = <2>;
+		vcc-supply = <&reg_vexp_3v3>;
 		status = "okay";
 	};
 
