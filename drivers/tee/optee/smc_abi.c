@@ -940,10 +940,28 @@ static int optee_smc_do_call_with_arg(struct tee_context *ctx,
 		request_bus_freq(BUS_FREQ_HIGH);
 #endif
 
+	/*
+	 * OP-TEE executes the secure-world thread on the same physical CPU
+	 * that issues the SMC and, on every RPC/foreign-interrupt/mutex-wait
+	 * return to normal world, resumes it using only the secure thread id
+	 * without any affinity to the originating CPU. If the scheduler
+	 * migrates this task between the initial call and an RPC resume, the
+	 * secure thread can continue on a different CPU. On i.MX9 SoCs the
+	 * ELE MU checks that one message is driven from a single core, so
+	 * pin the task to the current CPU for the whole call/RPC loop there.
+	 * migrate_disable() is used instead of preempt_disable()/get_cpu()
+	 * because the RPC handlers may sleep (shared-memory allocation, RPMB,
+	 * file-system, wait-queue, etc.); this keeps the task on one CPU
+	 * while still allowing preemption and sleeping.
+	 */
+	if (optee->smc.pin_cpu)
+		migrate_disable();
+
 	while (true) {
 		struct arm_smccc_res res;
 
 		trace_optee_invoke_fn_begin(&param);
+
 		optee->smc.invoke_fn(param.a0, param.a1, param.a2, param.a3,
 				     param.a4, param.a5, param.a6, param.a7,
 				     &res);
@@ -968,9 +986,13 @@ static int optee_smc_do_call_with_arg(struct tee_context *ctx,
 		}
 	}
 
+	if (optee->smc.pin_cpu)
+		migrate_enable();
+
 	optee_rpc_finalize_call(&call_ctx);
 
 #if defined(CONFIG_HAVE_IMX_BUSFREQ)
+
 	/*
 	 * Release Busfreq from HIGH
 	 */
@@ -1739,6 +1761,30 @@ static int optee_protmem_pool_init(struct optee *optee)
 	return rc;
 }
 
+/*
+ * On i.MX9 SoCs OP-TEE talks to the EdgeLock Enclave through a MU that
+ * requires every word of one message to be written from the same core.
+ * Report whether each OP-TEE call/RPC loop must stay on one CPU.
+ *
+ * i.MX91 is excluded because it is single-core, so the task cannot migrate
+ * between CPUs and the message cannot be split across cores.
+ */
+static bool optee_soc_needs_cpu_pin(void)
+{
+	struct property *prop;
+	const char *compat;
+
+	if (!IS_ENABLED(CONFIG_ARCH_MXC) || !of_root)
+		return false;
+
+	of_property_for_each_string(of_root, "compatible", prop, compat)
+		if (str_has_prefix(compat, "fsl,imx9") &&
+		    !str_has_prefix(compat, "fsl,imx91"))
+			return true;
+
+	return false;
+}
+
 static int optee_probe(struct platform_device *pdev)
 {
 	optee_invoke_fn *invoke_fn;
@@ -1845,6 +1891,7 @@ static int optee_probe(struct platform_device *pdev)
 	optee->ops = &optee_ops;
 	optee->smc.invoke_fn = invoke_fn;
 	optee->smc.sec_caps = sec_caps;
+	optee->smc.pin_cpu = optee_soc_needs_cpu_pin();
 	optee->rpc_param_count = rpc_param_count;
 
 	if (IS_REACHABLE(CONFIG_RPMB) &&
