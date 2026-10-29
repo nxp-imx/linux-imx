@@ -31,12 +31,14 @@ properties:
       - const: fsl,imx8ulp-mu-s4
       - const: fsl,imx93-mu-s4
       - const: fsl,imx94-mu-prime
+      - const: fsl,imx94-mu-prime-uio
       - const: fsl,imx94-mu-v2x
       - const: fsl,imx95-mu
       - const: fsl,imx95-mu-cm0p
       - const: fsl,imx95-mu-ele
       - const: fsl,imx95-mu-v2x
       - const: fsl,imx952-mu-prime
+      - const: fsl,imx952-mu-prime-uio
       - items:
           - const: fsl,imx93-mu
           - const: fsl,imx8ulp-mu
@@ -169,7 +171,9 @@ allOf:
         compatible:
           enum:
             - fsl,imx94-mu-prime
+            - fsl,imx94-mu-prime-uio
             - fsl,imx952-mu-prime
+            - fsl,imx952-mu-prime-uio
     then:
       properties:
         reg:
