@@ -153,7 +153,7 @@ static int prime_probe(struct platform_device *pdev)
 	 * 1. Map PRIME MMIO (MU registers)
 	 * ------------------------------
 	 */
-	mu_res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	mu_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "prime");
 	if (!mu_res || !mu_res->start) {
 		dev_err(dev, "no MU MMIO resource\n");
 		return -ENODEV;
@@ -205,7 +205,7 @@ static int prime_probe(struct platform_device *pdev)
 	 * 3. Map ATU MMIO (ATU registers)
 	 * ------------------------------
 	 */
-	atu_res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+	atu_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "atu");
 	if (!atu_res) {
 		dev_err(dev, "No ATU MMIO resource\n");
 		goto skip_atu;
