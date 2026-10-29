@@ -822,7 +822,18 @@
 	boot = <&vpuenc_boot>;
 };
 
+/*
+ * The PRIME MU drives the fast crypto engine, and this board drives the engine
+ * from userspace rather than from the kernel: the PFCE crypto node is
+ * disabled, and the userspace library reaches the engine through UIO.
+ *
+ * Naming the -uio compatible is what selects that. The mailbox compatible the
+ * SoC dtsi carries would bind imx-mailbox instead, and only one driver can own
+ * the node, so the string is replaced rather than extended. A board wanting
+ * the in-kernel PFCE driver leaves this node as the dtsi declares it.
+ */
 &v2x_mu2 {
+	compatible = "fsl,imx952-mu-prime-uio";
 	memory-region = <&prime_reserved>;
 };
 
