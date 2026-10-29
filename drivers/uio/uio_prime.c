@@ -308,9 +308,22 @@ static void prime_remove(struct platform_device *pdev)
 	}
 }
 
+/*
+ * Bound only through the -uio compatibles, which no other driver claims. The
+ * MU Prime is also a mailbox the kernel can drive, and imx-mailbox matches
+ * "fsl,imx94-mu-prime" for that. Both cannot own the same node, so the device
+ * tree decides: a board that wants the engine driven from userspace names the
+ * string below instead of the mailbox one.
+ *
+ * Listing the mailbox compatibles here as well would not work. A driver
+ * matches on any entry of a node's compatible list, and imx-mailbox registers
+ * at arch_initcall, before the platform devices exist; this driver registers
+ * at device_initcall, by which time the node is already bound. The strings
+ * therefore have to be mutually exclusive rather than ordered by preference.
+ */
 static const struct of_device_id prime_of_match[] = {
-	{ .compatible = "fsl,imx94-mu-prime", },
-	{ .compatible = "fsl,imx952-mu-prime", },
+	{ .compatible = "fsl,imx94-mu-prime-uio", },
+	{ .compatible = "fsl,imx952-mu-prime-uio", },
 	{},
 };
 
