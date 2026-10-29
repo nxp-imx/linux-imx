@@ -2806,12 +2806,14 @@
 		mboxes = <&v2x_mu2 0 0>,
 			 <&v2x_mu2 1 0>;
 		mbox-names = "tx", "rx";
+		status = "disabled";
 	};
 
 	pfce: pfce-crypto {
 		compatible = "nxp,pfce-crypto";
 		mboxes = <&v2x_mu2 3 0>;
 		mbox-names = "rxdb";
+		status = "disabled";
 	};
 
 };
