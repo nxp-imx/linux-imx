@@ -557,14 +557,20 @@
 };
 
 &mu11 {
+	/* Workaround: to let imx-mailbox driver save/restore MU */
+	/delete-property/ clocks;
 	status = "okay";
 };
 
 &mu13 {
+	/* Workaround: to let imx-mailbox driver save/restore MU */
+	/delete-property/ clocks;
 	status = "okay";
 };
 
 &mu15 {
+	/* Workaround: to let imx-mailbox driver save/restore MU */
+	/delete-property/ clocks;
 	status = "okay";
 };
 
