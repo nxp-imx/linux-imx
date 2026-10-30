@@ -648,6 +648,8 @@
 };
 
 &mu7 {
+	/* Workaround: to let imx-mailbox driver save/restore MU */
+	/delete-property/ clocks;
 	status = "okay";
 };
 
