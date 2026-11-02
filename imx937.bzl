@@ -427,14 +427,6 @@ _IMX937_EXT_MODULES = [
     "//nxp-mwifiex:mwifiex_modules_imx937",
 ]
 
-# Mesa GPU modules (USE_GPU_DRIVERS=mesa)
-_IMX937_MESA_GPU_MODULES = [
-    "drivers/gpu/drm/drm_exec.ko",
-    "drivers/gpu/drm/drm_gpuvm.ko",
-    "drivers/gpu/drm/scheduler/gpu-sched.ko",
-    "drivers/gpu/drm/panthor/panthor.ko",
-]
-
 # Combined list of all in-tree modules for kernel_build
 _IMX937_IN_TREE_MODULES = _IMX937_VENDOR_RAMDISK_MODULES + _IMX937_VENDOR_DLKM_MODULES + _IMX937_MALI_GPU_MODULES
 
@@ -523,20 +515,6 @@ def define_imx937():
         name = "imx937_vendor_dlkm_modules_load_order",
         out = "imx937_vendor_dlkm_modules.load",
         content = [m.split("/")[-1] for m in _IMX937_RECOVERY_ADDITION_MODULES + _IMX937_VENDOR_DLKM_MODULES + _IMX937_MALI_GPU_MODULES] + _IMX937_EXT_VENDOR_DLKM_MODULES + [""],
-    )
-
-    # Modules list for vendor_dlkm (mesa GPU mode)
-    write_file(
-        name = "imx937_mesa_vendor_dlkm_modules_list",
-        out = "imx937_mesa_vendor_dlkm_modules.txt",
-        content = [m.split("/")[-1] for m in _IMX937_RECOVERY_ADDITION_MODULES + _IMX937_VENDOR_DLKM_MODULES + _IMX937_MESA_GPU_MODULES] + _IMX937_EXT_VENDOR_DLKM_MODULES + [""],
-    )
-
-    # Explicit module load order for vendor_dlkm (mesa GPU mode)
-    write_file(
-        name = "imx937_mesa_vendor_dlkm_modules_load_order",
-        out = "imx937_mesa_vendor_dlkm_modules.load",
-        content = [m.split("/")[-1] for m in _IMX937_RECOVERY_ADDITION_MODULES + _IMX937_VENDOR_DLKM_MODULES + _IMX937_MESA_GPU_MODULES] + _IMX937_EXT_VENDOR_DLKM_MODULES + [""],
     )
 
     # ==========================================================================
@@ -633,7 +611,7 @@ def define_imx937():
         vendor_boot_name = "vendor_boot",
     )
 
-    # vendor_dlkm.img - contains recovery + vendor dlkm + Mali GPU modules
+    # vendor_dlkm.img - contains recovery + vendor dlkm + GPU modules
     vendor_dlkm_image(
         name = "imx937_vendor_dlkm",
         kernel_modules_install = ":imx937_modules_install",
@@ -641,20 +619,6 @@ def define_imx937():
         modules_list = ":imx937_vendor_dlkm_modules_list",
         # Explicit load order matching recovery + vendor dlkm + GPU modules
         modules_load = ":imx937_vendor_dlkm_modules_load_order",
-        # Strip modules already in initramfs to avoid duplication
-        vendor_boot_modules_load = ":imx937_initramfs",
-        fs_type = "erofs",
-        build_flatten = True,
-    )
-
-    # vendor_dlkm.img (mesa) - contains recovery + vendor dlkm + Mesa GPU modules
-    vendor_dlkm_image(
-        name = "imx937_mesa_vendor_dlkm",
-        kernel_modules_install = ":imx937_modules_install",
-        # Include vendor dlkm + Mesa GPU modules (panthor, drm_exec, etc.)
-        modules_list = ":imx937_mesa_vendor_dlkm_modules_list",
-        # Explicit load order matching recovery + vendor dlkm + Mesa GPU modules
-        modules_load = ":imx937_mesa_vendor_dlkm_modules_load_order",
         # Strip modules already in initramfs to avoid duplication
         vendor_boot_modules_load = ":imx937_initramfs",
         fs_type = "erofs",
@@ -686,21 +650,11 @@ def define_imx937():
         visibility = ["//visibility:private"],
     )
 
-    # Vendor DLKM (Mali GPU — default)
+    # Vendor DLKM
     pkg_files(
         name = "imx937_vendor_dlkm_files",
         srcs = [
             ":imx937_vendor_dlkm",
-        ],
-        strip_prefix = strip_prefix.files_only(),
-        visibility = ["//visibility:private"],
-    )
-
-    # Vendor DLKM (Mesa GPU — USE_GPU_DRIVERS=mesa)
-    pkg_files(
-        name = "imx937_mesa_vendor_dlkm_files",
-        srcs = [
-            ":imx937_mesa_vendor_dlkm",
         ],
         strip_prefix = strip_prefix.files_only(),
         visibility = ["//visibility:private"],
@@ -819,36 +773,6 @@ def define_imx937():
             ":imx937_dtb_files",
         ],
         destdir = "out/imx_frdm_937_aarch64/dist",
-    )
-
-    # ==========================================================================
-    # Distribution targets — Mesa GPU mode (USE_GPU_DRIVERS=mesa)
-    # ==========================================================================
-
-    # Full distribution (mesa — panthor GPU instead of Mali)
-    # Command: tools/bazel run //kernel_imx:imx937_mesa_dist
-    pkg_install(
-        name = "imx937_mesa_dist",
-        srcs = [
-            ":imx937_kernel_files",
-            ":imx937_vendor_boot_files",
-            ":imx937_mesa_vendor_dlkm_files",
-            ":imx937_boot_files",
-            ":imx937_system_dlkm_files",
-            ":imx937_dtb_files",
-        ],
-        destdir = "out/imx_frdm_937_aarch64_mesa/dist",
-    )
-
-    # Vendor DLKM only (mesa — panthor GPU modules)
-    # Command: tools/bazel run //kernel_imx:imx937_mesa_vendor_dlkm_dist
-    pkg_install(
-        name = "imx937_mesa_vendor_dlkm_dist",
-        srcs = [
-            ":imx937_kernel_files",
-            ":imx937_mesa_vendor_dlkm_files",
-        ],
-        destdir = "out/imx_frdm_937_aarch64_mesa/dist",
     )
 
 # Export module lists for use in BUILD.bazel or other .bzl files
