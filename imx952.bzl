@@ -238,12 +238,23 @@ _IMX952_RECOVERY_ADDITION_MODULES = [
 # = IMX_ANDROID_FIRST_STAGE_MODULES + IMX_RECOVERY_FIRST_STAGE_ADDITION_MODULES
 _IMX952_VENDOR_RAMDISK_MODULES = _IMX952_FIRST_STAGE_MODULES + _IMX952_RECOVERY_ADDITION_MODULES
 
-# Mali GPU modules (USE_GPU_DRIVERS=mali)
+# Mali GPU modules
 _IMX952_MALI_GPU_MODULES = [
     "drivers/gpu/arm/pma/protected_memory_allocator.ko",
     "drivers/gpu/arm/pma/protected_heap.ko",
     "drivers/gpu/arm/midgard/mali_kbase.ko",
 ]
+
+# Mesa GPU modules
+_IMX952_MESA_GPU_MODULES = [
+    "drivers/gpu/drm/drm_exec.ko",
+    "drivers/gpu/drm/drm_gpuvm.ko",
+    "drivers/gpu/drm/scheduler/gpu-sched.ko",
+    "drivers/gpu/drm/panthor/panthor.ko",
+]
+
+# All GPU modules (Mali + Mesa)
+_IMX952_GPU_MODULES = _IMX952_MALI_GPU_MODULES + _IMX952_MESA_GPU_MODULES
 
 # BOARD_VENDOR_KERNEL_MODULES - modules loaded later during boot (vendor_dlkm)
 # Note: vendor_dlkm also includes _IMX952_RECOVERY_ADDITION_MODULES
@@ -392,12 +403,9 @@ _IMX952_IMPLICIT_MODULES = [
     "drivers/mtd/parsers/ofpart.ko",
     "drivers/cpufreq/cpufreq-dt-platdev.ko",
     "net/sched/act_gate.ko",
-    "drivers/gpu/drm/drm_gpuvm.ko",
-    "drivers/gpu/drm/scheduler/gpu-sched.ko",
     "sound/soc/codecs/snd-soc-wm-hubs.ko",
     "drivers/trusty/trusty-populate.ko",
     "net/sched/sch_taprio.ko",
-    "drivers/gpu/drm/panthor/panthor.ko",
     "drivers/pinctrl/freescale/pinctrl-imx8ulp.ko",
     "drivers/usb/chipidea/ci_hdrc_msm.ko",
     "net/sched/sch_mqprio.ko",
@@ -407,7 +415,6 @@ _IMX952_IMPLICIT_MODULES = [
     "drivers/cpufreq/imx-cpufreq-dt.ko",
     "drivers/soc/imx/soc-imx8m.ko",
     "drivers/mtd/chips/chipreg.ko",
-    "drivers/gpu/drm/drm_exec.ko",
     "drivers/pinctrl/freescale/pinctrl-imx8mp.ko",
     "drivers/rpmsg/imx_rpmsg_chre.ko",
     "drivers/gpu/drm/bridge/ite-it6263.ko",
@@ -424,7 +431,7 @@ _IMX952_EXT_MODULES = [
 ]
 
 # Combined list of all in-tree modules for kernel_build
-_IMX952_IN_TREE_MODULES = _IMX952_VENDOR_RAMDISK_MODULES + _IMX952_VENDOR_DLKM_MODULES + _IMX952_MALI_GPU_MODULES
+_IMX952_IN_TREE_MODULES = _IMX952_VENDOR_RAMDISK_MODULES + _IMX952_VENDOR_DLKM_MODULES + _IMX952_GPU_MODULES
 
 # Module load lists for initramfs
 # BOARD_VENDOR_RAMDISK_KERNEL_MODULES_LOAD (normal boot, first stage only)
@@ -518,15 +525,16 @@ def define_imx952():
     write_file(
         name = "imx952_vendor_dlkm_modules_list",
         out = "imx952_vendor_dlkm_modules.txt",
-        content = [m.split("/")[-1] for m in _IMX952_RECOVERY_ADDITION_MODULES + _IMX952_VENDOR_DLKM_MODULES + _IMX952_MALI_GPU_MODULES] + _IMX952_EXT_VENDOR_DLKM_MODULES + [""],
+        content = [m.split("/")[-1] for m in _IMX952_RECOVERY_ADDITION_MODULES + _IMX952_VENDOR_DLKM_MODULES + _IMX952_GPU_MODULES] + _IMX952_EXT_VENDOR_DLKM_MODULES + [""],
     )
 
     # Explicit module load order for vendor_dlkm
-    # Matches the order defined in recovery + vendor dlkm + GPU modules
+    # Matches the order defined in recovery + vendor dlkm
+    # Excludes GPU modules
     write_file(
         name = "imx952_vendor_dlkm_modules_load_order",
         out = "imx952_vendor_dlkm_modules.load",
-        content = [m.split("/")[-1] for m in _IMX952_RECOVERY_ADDITION_MODULES + _IMX952_VENDOR_DLKM_MODULES + _IMX952_MALI_GPU_MODULES] + _IMX952_EXT_VENDOR_DLKM_MODULES + [""],
+        content = [m.split("/")[-1] for m in _IMX952_RECOVERY_ADDITION_MODULES + _IMX952_VENDOR_DLKM_MODULES] + _IMX952_EXT_VENDOR_DLKM_MODULES + [""],
     )
 
     # ==========================================================================
@@ -793,6 +801,8 @@ IMX952_VENDOR_DLKM_MODULES = _IMX952_VENDOR_DLKM_MODULES
 IMX952_FIRST_STAGE_MODULES = _IMX952_FIRST_STAGE_MODULES
 IMX952_RECOVERY_ADDITION_MODULES = _IMX952_RECOVERY_ADDITION_MODULES
 IMX952_MALI_GPU_MODULES = _IMX952_MALI_GPU_MODULES
+IMX952_MESA_GPU_MODULES = _IMX952_MESA_GPU_MODULES
+IMX952_GPU_MODULES = _IMX952_GPU_MODULES
 IMX952_IN_TREE_MODULES = _IMX952_IN_TREE_MODULES
 IMX952_EXT_MODULES = _IMX952_EXT_MODULES
 IMX952_MODULES_LIST = _IMX952_MODULES_LIST

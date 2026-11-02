@@ -242,12 +242,23 @@ _IMX937_RECOVERY_ADDITION_MODULES = [
 # = IMX_ANDROID_FIRST_STAGE_MODULES + IMX_RECOVERY_FIRST_STAGE_ADDITION_MODULES
 _IMX937_VENDOR_RAMDISK_MODULES = _IMX937_FIRST_STAGE_MODULES + _IMX937_RECOVERY_ADDITION_MODULES
 
-# Mali GPU modules (USE_GPU_DRIVERS=mali)
+# Mali GPU modules
 _IMX937_MALI_GPU_MODULES = [
     "drivers/gpu/arm/pma/protected_memory_allocator.ko",
     "drivers/gpu/arm/pma/protected_heap.ko",
     "drivers/gpu/arm/midgard/mali_kbase.ko",
 ]
+
+# Mesa GPU modules
+_IMX937_MESA_GPU_MODULES = [
+    "drivers/gpu/drm/drm_exec.ko",
+    "drivers/gpu/drm/drm_gpuvm.ko",
+    "drivers/gpu/drm/scheduler/gpu-sched.ko",
+    "drivers/gpu/drm/panthor/panthor.ko",
+]
+
+# All GPU modules (Mali + Mesa)
+_IMX937_GPU_MODULES = _IMX937_MALI_GPU_MODULES + _IMX937_MESA_GPU_MODULES
 
 # BOARD_VENDOR_KERNEL_MODULES - modules loaded later during boot (vendor_dlkm)
 # Note: vendor_dlkm also includes _IMX937_RECOVERY_ADDITION_MODULES
@@ -376,7 +387,6 @@ _IMX937_EXT_VENDOR_DLKM_MODULES = [
 # SharedBoardConfig.mk, so it is treated as optional here.
 _IMX937_IMPLICIT_MODULES = [
     "drivers/trusty/trusty-test.ko",
-    "drivers/gpu/drm/scheduler/gpu-sched.ko",
     "sound/soc/fsl/snd-soc-fsl-ssi.ko",
     "drivers/gpu/drm/bridge/ite-it6263.ko",
     "drivers/pinctrl/freescale/pinctrl-imx8mm.ko",
@@ -386,7 +396,6 @@ _IMX937_IMPLICIT_MODULES = [
     "sound/soc/fsl/snd-soc-fsl-esai.ko",
     "drivers/pinctrl/freescale/pinctrl-imx8ulp.ko",
     "sound/soc/codecs/snd-soc-wm-hubs.ko",
-    "drivers/gpu/drm/drm_gpuvm.ko",
     "drivers/pinctrl/freescale/pinctrl-imx8mp.ko",
     "drivers/rpmsg/imx_rpmsg.ko",
     "drivers/pinctrl/freescale/pinctrl-imx8mn.ko",
@@ -394,14 +403,12 @@ _IMX937_IMPLICIT_MODULES = [
     "drivers/mfd/wm8994.ko",
     "drivers/video/fbdev/mxc/mxc_edid.ko",
     "drivers/trusty/trusty-populate.ko",
-    "drivers/gpu/drm/panthor/panthor.ko",
     "sound/soc/fsl/snd-soc-fsl-spdif.ko",
     "drivers/rpmsg/imx_rpmsg_tty.ko",
     "net/sched/sch_etf.ko",
     "net/sched/sch_mqprio.ko",
     "drivers/pmdomain/imx/imx93-pd.ko",
     "drivers/soc/imx/soc-imx8m.ko",
-    "drivers/gpu/drm/drm_exec.ko",
     "drivers/mtd/chips/chipreg.ko",
     "net/sched/sch_taprio.ko",
     "drivers/usb/chipidea/ci_hdrc_usb2.ko",
@@ -428,7 +435,7 @@ _IMX937_EXT_MODULES = [
 ]
 
 # Combined list of all in-tree modules for kernel_build
-_IMX937_IN_TREE_MODULES = _IMX937_VENDOR_RAMDISK_MODULES + _IMX937_VENDOR_DLKM_MODULES + _IMX937_MALI_GPU_MODULES
+_IMX937_IN_TREE_MODULES = _IMX937_VENDOR_RAMDISK_MODULES + _IMX937_VENDOR_DLKM_MODULES + _IMX937_GPU_MODULES
 
 # Module load lists for initramfs
 # BOARD_VENDOR_RAMDISK_KERNEL_MODULES_LOAD (normal boot, first stage only)
@@ -506,15 +513,16 @@ def define_imx937():
     write_file(
         name = "imx937_vendor_dlkm_modules_list",
         out = "imx937_vendor_dlkm_modules.txt",
-        content = [m.split("/")[-1] for m in _IMX937_RECOVERY_ADDITION_MODULES + _IMX937_VENDOR_DLKM_MODULES + _IMX937_MALI_GPU_MODULES] + _IMX937_EXT_VENDOR_DLKM_MODULES + [""],
+        content = [m.split("/")[-1] for m in _IMX937_RECOVERY_ADDITION_MODULES + _IMX937_VENDOR_DLKM_MODULES + _IMX937_GPU_MODULES] + _IMX937_EXT_VENDOR_DLKM_MODULES + [""],
     )
 
     # Explicit module load order for vendor_dlkm
-    # Matches the order defined in recovery + vendor dlkm + GPU modules
+    # Matches the order defined in recovery + vendor dlkm
+    # Excludes GPU modules
     write_file(
         name = "imx937_vendor_dlkm_modules_load_order",
         out = "imx937_vendor_dlkm_modules.load",
-        content = [m.split("/")[-1] for m in _IMX937_RECOVERY_ADDITION_MODULES + _IMX937_VENDOR_DLKM_MODULES + _IMX937_MALI_GPU_MODULES] + _IMX937_EXT_VENDOR_DLKM_MODULES + [""],
+        content = [m.split("/")[-1] for m in _IMX937_RECOVERY_ADDITION_MODULES + _IMX937_VENDOR_DLKM_MODULES] + _IMX937_EXT_VENDOR_DLKM_MODULES + [""],
     )
 
     # ==========================================================================
@@ -781,6 +789,8 @@ IMX937_VENDOR_DLKM_MODULES = _IMX937_VENDOR_DLKM_MODULES
 IMX937_FIRST_STAGE_MODULES = _IMX937_FIRST_STAGE_MODULES
 IMX937_RECOVERY_ADDITION_MODULES = _IMX937_RECOVERY_ADDITION_MODULES
 IMX937_MALI_GPU_MODULES = _IMX937_MALI_GPU_MODULES
+IMX937_MESA_GPU_MODULES = _IMX937_MESA_GPU_MODULES
+IMX937_GPU_MODULES = _IMX937_GPU_MODULES
 IMX937_IN_TREE_MODULES = _IMX937_IN_TREE_MODULES
 IMX937_EXT_MODULES = _IMX937_EXT_MODULES
 IMX937_MODULES_LIST = _IMX937_MODULES_LIST
