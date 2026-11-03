@@ -793,6 +793,7 @@
 };
 
 &usb3_phy {
+	orientation-switch;
 	status = "okay";
 
 	port {
