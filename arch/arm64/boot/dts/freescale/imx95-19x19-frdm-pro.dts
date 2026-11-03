@@ -477,12 +477,6 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&pinctrl_ptn5110>;
 
-		port {
-			typec_dr_sw: endpoint {
-				remote-endpoint = <&usb3_drd_sw>;
-			};
-		};
-
 		typec_con: connector {
 			compatible = "usb-c-connector";
 			label = "USB-C";
@@ -499,8 +493,17 @@
 				#address-cells = <1>;
 				#size-cells = <0>;
 
+				port@0 {
+					reg = <0>;
+
+					typec_con_hs: endpoint {
+						remote-endpoint = <&usb3_data_hs>;
+					};
+				};
+
 				port@1 {
 					reg = <1>;
+
 					typec_con_ss: endpoint {
 						remote-endpoint = <&usb3_data_ss>;
 					};
@@ -820,8 +823,8 @@
 	status = "okay";
 
 	port {
-		usb3_drd_sw: endpoint {
-			remote-endpoint = <&typec_dr_sw>;
+		usb3_data_hs: endpoint {
+			remote-endpoint = <&typec_con_hs>;
 		};
 	};
 };
