@@ -462,7 +462,7 @@ _IMX952_DTB_OUTS = [
     "arch/arm64/boot/dts/freescale/imx952-evk-kd123c02.dtb",
     "arch/arm64/boot/dts/freescale/imx952-evk-adv7535-ap1302-csi0-4lanes.dtb",
     "arch/arm64/boot/dts/freescale/imx952-evk-adv7535-ox03c10-csi0.dtb",
-    "arch/arm64/boot/dts/freescale/imx952-evk-it6263-lvds0-ox03c10-csi0.dtb",
+    "arch/arm64/boot/dts/freescale/imx952-evk-it6263-lvds0-ox03c10-csi0-4lanes.dtb",
     "arch/arm64/boot/dts/freescale/imx952-evk-adv7535-os08a20-csi0-4lanes-cs42888.dtb",
     "arch/arm64/boot/dts/freescale/imx952-evk-adv7535-os08a20-csi0-4lanes-mqs.dtb",
     "arch/arm64/boot/dts/freescale/imx952-evk-dsi-serdes.dtb",
