@@ -297,9 +297,9 @@ static struct se_if_node_info_list imx95_info = {
 			{
 			/*
 			 * The crypto engine shares its message unit with
-			 * Prime-SHE, so it carries the same tags. Only one of
-			 * the two can be enabled at a time. Driven from the
-			 * crypto API alone, hence no character device.
+			 * Prime-SHE. Only one of the two can be enabled
+			 * at a time. Driven from the crypto API alone,
+			 * hence no character device.
 			 */
 			.se_if_id = 6,
 			.mu_buff_size = 0,
@@ -307,7 +307,7 @@ static struct se_if_node_info_list imx95_info = {
 				.se_if_type = SE_TYPE_ID_PFCE,
 				.se_instance_id = 0,
 				.cmd_tag = 0x1b,
-				.rsp_tag = 0xe1,
+				.rsp_tag = 0xe5,
 				.success_tag = ELE_SUCCESS_IND,
 				.base_api_ver = MESSAGING_VERSION_2,
 				.fw_api_ver = MESSAGING_VERSION_2,
@@ -457,9 +457,9 @@ static struct se_if_node_info_list imx94_info = {
 			{
 			/*
 			 * The crypto engine shares its message unit with
-			 * Prime-SHE, so it carries the same tags. Only one of
-			 * the two can be enabled at a time. Driven from the
-			 * crypto API alone, hence no character device.
+			 * Prime-SHE. Only one of the two can be enabled
+			 * at a time. Driven from the crypto API alone,
+			 * hence no character device.
 			 */
 			.se_if_id = 7,
 			.mu_buff_size = 0,
