@@ -1024,6 +1024,9 @@ dtb-$(CONFIG_ARCH_MXC) += imx95-19x19-evk.dtb imx95-19x19-evk-lpspi-slave.dtb
 dtb-$(CONFIG_ARCH_MXC) += imx95-19x19-evk-tja1104-rgmii.dtb imx95-19x19-evk-tja1104-rmii.dtb
 dtb-$(CONFIG_ARCH_MXC) += imx95-19x19-evk-netc-rpmsg.dtb
 
+imx95-19x19-evk-sdwifi-dtbs := imx95-19x19-evk-os08a20-isp-adv7535.dtb imx95-19x19-evk-usdhc3-m2.dtbo
+dtb-$(CONFIG_ARCH_MXC) += imx95-19x19-evk-sdwifi.dtb
+
 imx95-19x19-evk-root-dtbs := imx95-19x19-evk.dtb imx95-jailhouse-root.dtbo
 dtb-$(CONFIG_ARCH_MXC) += imx95-19x19-evk-root.dtb
 imx95-15x15-evk-root-dtbs := imx95-15x15-evk.dtb imx95-jailhouse-root.dtbo
