@@ -405,12 +405,14 @@ static int xpcs_phy_an_ctrl_restore(struct dw_xpcs *xpcs, u16 an_ctrl, u16 dig_c
 
 	ret = xpcs_phy_modify(xpcs, XPCS_DEV, MDIO_MMD_VEND2, MII_AN_CTRL,
 			      MII_AN_CTRL_PCS_MODE_MASK | MII_AN_CTRL_TX_CONFIG,
-			      an_ctrl);
+			      an_ctrl & (MII_AN_CTRL_PCS_MODE_MASK |
+			      MII_AN_CTRL_TX_CONFIG));
 	if (ret)
 		return ret;
 
 	return xpcs_phy_modify(xpcs, XPCS_DEV, MDIO_MMD_VEND2, MII_DIG_CTRL1,
-			       MII_DIG_CTRL1_MAC_AUTO_SW, dig_ctrl1);
+			       MII_DIG_CTRL1_MAC_AUTO_SW, dig_ctrl1 &
+			       MII_DIG_CTRL1_MAC_AUTO_SW);
 }
 
 static void mx95_xpcs_phy_reg_lock(struct dw_xpcs *xpcs)
