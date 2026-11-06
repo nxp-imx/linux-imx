@@ -1239,16 +1239,22 @@ timeout:
 	return -ETIMEDOUT;
 }
 
+static void xpcs_phy_sgmii_post_config(struct dw_xpcs *xpcs, bool is_2p5g)
+{
+	u16 val;
+
+	val = FIELD_PREP(DW_VR_MII_PCS_MODE_MASK,
+			 is_2p5g ? 0 : DW_VR_MII_PCS_MODE_C37_SGMII);
+	xpcs_phy_modify(xpcs, XPCS_DEV, MDIO_MMD_VEND2, MII_AN_CTRL,
+			DW_VR_MII_PCS_MODE_MASK, val);
+	xpcs_modify_an_enable(xpcs, !is_2p5g);
+}
+
 static int imx94_xpcs_phy_sgmii_config(struct dw_xpcs *xpcs, bool is_2p5g)
 {
-	u16 an_ctrl, dig_ctrl1;
 	int ret;
 
 	ret = xpcs_phy_reg_lock(xpcs);
-	if (ret)
-		return ret;
-
-	ret = xpcs_phy_an_ctrl_save(xpcs, &an_ctrl, &dig_ctrl1);
 	if (ret)
 		return ret;
 
@@ -1270,9 +1276,7 @@ static int imx94_xpcs_phy_sgmii_config(struct dw_xpcs *xpcs, bool is_2p5g)
 	if (ret)
 		return ret;
 
-	ret = xpcs_phy_an_ctrl_restore(xpcs, an_ctrl, dig_ctrl1);
-	if (ret)
-		return ret;
+	xpcs_phy_sgmii_post_config(xpcs, is_2p5g);
 
 	ret = xpcs_phy_reg_unlock(xpcs);
 	if (ret)
@@ -2045,14 +2049,9 @@ timeout:
 
 static int imx95_xpcs_phy_sgmii_config(struct dw_xpcs *xpcs, bool is_2p5g)
 {
-	u16 an_ctrl, dig_ctrl1;
 	int ret;
 
 	ret = xpcs_phy_reg_lock(xpcs);
-	if (ret)
-		return ret;
-
-	ret = xpcs_phy_an_ctrl_save(xpcs, &an_ctrl, &dig_ctrl1);
 	if (ret)
 		return ret;
 
@@ -2071,9 +2070,7 @@ static int imx95_xpcs_phy_sgmii_config(struct dw_xpcs *xpcs, bool is_2p5g)
 	if (ret)
 		return ret;
 
-	ret = xpcs_phy_an_ctrl_restore(xpcs, an_ctrl, dig_ctrl1);
-	if (ret)
-		return ret;
+	xpcs_phy_sgmii_post_config(xpcs, is_2p5g);
 
 	ret = xpcs_phy_reg_unlock(xpcs);
 	if (ret)
