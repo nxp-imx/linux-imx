@@ -1129,8 +1129,10 @@ static int ox05b1s_s_stream(struct v4l2_subdev *sd, int enable)
 			ret = cci_write(sensor->regmap, OX05B1S_REG_SW_STB,
 					0x01, NULL);
 	} else {
-		if (!pm_runtime_status_suspended(&client->dev))
+		if (pm_runtime_get_if_active(&client->dev) > 0) {
 			ret = cci_write(sensor->regmap, OX05B1S_REG_SW_STB, 0x00, NULL);
+			pm_runtime_put_autosuspend(&client->dev);
+		}
 	}
 
 	sensor->stream_status = enable;
