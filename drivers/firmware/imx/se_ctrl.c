@@ -2053,47 +2053,6 @@ exit:
 	return err;
 }
 
-static void rollback_shared_mem_pos(struct se_if_device_ctx *dev_ctx, uint32_t flags, u32 length)
-{
-	struct se_shared_mem *shared_mem = NULL;
-	struct mu_mem_info *mu_mem = NULL;
-
-	if (flags & SE_IO_BUF_FLAGS_USE_MU_BUF) {
-		mu_mem = &dev_ctx->priv->mu_mem;
-		lockdep_assert_held(&mu_mem->owner_lock);
-		shared_mem = &mu_mem->shared_mem;
-	} else {
-		if ((flags & SE_IO_BUF_FLAGS_USE_SEC_MEM) &&
-		    (dev_ctx->priv->flags & SCU_MEM_CFG)) {
-			/* App requires to use secure memory for this buffer.*/
-			shared_mem = &dev_ctx->se_shared_mem_mgmt.secure_mem;
-		} else {
-			/* No specific requirement for this buffer. */
-			shared_mem = &dev_ctx->se_shared_mem_mgmt.non_secure_mem;
-		}
-	}
-
-	if (WARN_ON_ONCE(length > shared_mem->pos)) {
-		/*
-		 * Accounting is corrupt; reset pos and release the MU
-		 * owner_lock if this context holds it, so that no lock
-		 * leak occurs on this unexpected path.
-		 */
-		shared_mem->pos = 0;
-		if (mu_mem) {
-			WRITE_ONCE(mu_mem->owner_dev_ctx, NULL);
-			mutex_unlock(&mu_mem->owner_lock);
-		}
-		return;
-	}
-
-	shared_mem->pos -= length;
-	if (mu_mem && !shared_mem->pos) {
-		WRITE_ONCE(mu_mem->owner_dev_ctx, NULL);
-		mutex_unlock(&mu_mem->owner_lock);
-	}
-}
-
 int get_shared_mem_slot(struct se_if_device_ctx *dev_ctx, uint32_t flags,
 			u32 length, dma_addr_t *ele_dma_addr, void **ptr)
 {
@@ -2106,10 +2065,10 @@ int get_shared_mem_slot(struct se_if_device_ctx *dev_ctx, uint32_t flags,
 		mu_mem = &dev_ctx->priv->mu_mem;
 		/*
 		 * Lockless read: READ_ONCE pairs with the WRITE_ONCE stores
-		 * in se_dev_ctx_shared_mem_cleanup() and
-		 * rollback_shared_mem_pos() to document intent and silence
-		 * KCSAN.  owner_dev_ctx is only written while owner_lock is
-		 * held, so once we hold the lock the value is stable.
+		 * in se_dev_ctx_shared_mem_cleanup() to document intent and
+		 * silence KCSAN.  owner_dev_ctx is only written while
+		 * owner_lock is held, so once we hold the lock the value is
+		 * stable.
 		 */
 		if (READ_ONCE(mu_mem->owner_dev_ctx) != dev_ctx) {
 			/*
@@ -2117,18 +2076,21 @@ int get_shared_mem_slot(struct se_if_device_ctx *dev_ctx, uint32_t flags,
 			 * across all subsequent SE_IOCTL_SETUP_IOBUF calls from
 			 * this file descriptor.  It is released either by
 			 * se_dev_ctx_shared_mem_cleanup() after the matching
-			 * SE_IOCTL_CMD_SEND_RCV_RSP completes or the fd is
-			 * closed, or earlier by rollback_shared_mem_pos() when
-			 * all MU slots are freed on an error path.  This
-			 * serialises concurrent contexts sharing the same MU
-			 * memory buffer.
+			 * SE_IOCTL_CMD_SEND_RCV_RSP completes, when a
+			 * SE_IOCTL_SETUP_IOBUF fails, or when the fd is
+			 * closed.  This serialises concurrent contexts sharing
+			 * the same MU memory buffer.
 			 *
 			 * pos is guaranteed zero whenever the lock is free
 			 * (every release path resets it first), so the explicit
 			 * reset here is intentionally omitted.
+			 *
+			 * -EINTR, not -ERESTARTSYS: a restarted call would
+			 * re-issue only this buffer, after the failure has
+			 * already dropped the buffers set up before it.
 			 */
 			if (mutex_lock_interruptible(&mu_mem->owner_lock))
-				return -ERESTARTSYS;
+				return -EINTR;
 			WRITE_ONCE(mu_mem->owner_dev_ctx, dev_ctx);
 		}
 		shared_mem = &mu_mem->shared_mem;
@@ -2154,28 +2116,12 @@ int get_shared_mem_slot(struct se_if_device_ctx *dev_ctx, uint32_t flags,
 		dev_err(dev_ctx->priv->dev,
 			"%s: Not enough space in shared memory\n",
 			dev_ctx->devname);
-		if (flags & SE_IO_BUF_FLAGS_RESET_ON_ERROR) {
-			/*
-			 * Caller requested a full reset: wipe all previously
-			 * allocated slots, reset pos to zero, and release the
-			 * MU owner_lock so another context can take over.
-			 * Without this flag the earlier slots are still live;
-			 * leave pos and the lock alone so that
-			 * se_dev_ctx_shared_mem_cleanup() can release them
-			 * correctly when the command sequence unwinds.
-			 */
-			void *p = shared_mem->ptr;
-
-			if (!virt_addr_valid(p))
-				memset_io((void __iomem *)p, 0, shared_mem->pos);
-			else
-				memset(p, 0, shared_mem->pos);
-			shared_mem->pos = 0;
-			if (mu_mem && mu_mem->owner_dev_ctx == dev_ctx) {
-				WRITE_ONCE(mu_mem->owner_dev_ctx, NULL);
-				mutex_unlock(&mu_mem->owner_lock);
-			}
-		}
+		/*
+		 * Nothing is unwound here, not even with
+		 * SE_IO_BUF_FLAGS_RESET_ON_ERROR: the ioctl handler drops the
+		 * whole command on any failure, and releases the MU buffer
+		 * lock only after this context's slots in it are cleared.
+		 */
 		return -ENOMEM;
 	}
 
@@ -2281,16 +2227,28 @@ copy:
 		goto exit;
 	}
 exit:
-	/* Only roll back the shared memory slot on error; on the success
-	 * path the b_desc linked by add_b_desc_to_pending_list() owns the
-	 * slot and se_dev_ctx_shared_mem_cleanup() will release it later.
+	/*
+	 * A failed SETUP_IOBUF aborts the whole command being built on this
+	 * context, not just this one buffer.  The buffers set up before it
+	 * are still linked on pending_in/pending_out, and nothing else
+	 * releases them until the next CMD_SEND_RCV_RSP, read() or close().
+	 * If user space gives up on the command instead of sending it, the
+	 * next command on this fd would carry them along, and the copy-out
+	 * after its response would write into the previous command's user
+	 * buffers.  So drop every pending buffer and reset the pools now.
+	 * User space must then build the command again from its first
+	 * buffer.
+	 *
+	 * This slot is not linked on a pending list yet, so clear it here.
 	 */
-	if (dma_buf_ptr && err) {
-		if (!virt_addr_valid(dma_buf_ptr))
-			memset_io((void __iomem *)dma_buf_ptr, 0, io.length);
-		else
-			memset(dma_buf_ptr, 0, io.length);
-		rollback_shared_mem_pos(dev_ctx, io.flags, io.length);
+	if (err) {
+		if (dma_buf_ptr) {
+			if (!virt_addr_valid(dma_buf_ptr))
+				memset_io((void __iomem *)dma_buf_ptr, 0, io.length);
+			else
+				memset(dma_buf_ptr, 0, io.length);
+		}
+		se_dev_ctx_shared_mem_cleanup(dev_ctx);
 	}
 
 	return err;
