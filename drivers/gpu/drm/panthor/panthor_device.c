@@ -562,6 +562,92 @@ err_set_suspended:
 	return ret;
 }
 
+int panthor_device_system_suspend(struct device *dev)
+{
+	struct panthor_device *ptdev = dev_get_drvdata(dev);
+
+	/* Runtime PM is disabled by the PM core before the late suspend phase. */
+	return panthor_device_resume_and_get(ptdev);
+}
+
+int panthor_device_system_resume(struct device *dev)
+{
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+	return 0;
+}
+
+struct panthor_sleep_work {
+	struct work_struct work;
+	struct panthor_device *ptdev;
+	bool suspend;
+	int result;
+};
+
+static void panthor_device_sleep_work(struct work_struct *work)
+{
+	struct panthor_sleep_work *sleep = container_of(work, struct panthor_sleep_work, work);
+	struct panthor_device *ptdev = sleep->ptdev;
+	int cookie;
+
+	if (sleep->suspend) {
+		if (!drm_dev_enter(&ptdev->base, &cookie)) {
+			sleep->result = -ENODEV;
+			return;
+		}
+
+		panthor_sched_suspend_queues(ptdev);
+		sleep->result = pm_runtime_force_suspend(ptdev->base.dev);
+		if (sleep->result)
+			panthor_sched_resume_queues(ptdev, false);
+		drm_dev_exit(cookie);
+	} else {
+		sleep->result = pm_runtime_force_resume(ptdev->base.dev);
+		panthor_sched_resume_queues(ptdev, sleep->result != 0);
+	}
+}
+
+static int panthor_device_system_sleep(struct device *dev, bool suspend)
+{
+	struct panthor_device *ptdev = dev_get_drvdata(dev);
+	struct panthor_sleep_work sleep = {
+		.ptdev = ptdev,
+		.suspend = suspend,
+	};
+
+	if (suspend)
+		disable_work_sync(&ptdev->reset.work);
+
+	/* Serialize queue stop/start and power transitions with job timeouts. */
+	INIT_WORK_ONSTACK(&sleep.work, panthor_device_sleep_work);
+	queue_work(ptdev->reset.wq, &sleep.work);
+	flush_work(&sleep.work);
+	destroy_work_on_stack(&sleep.work);
+
+	if (!suspend || sleep.result) {
+		enable_work(&ptdev->reset.work);
+		if (atomic_read(&ptdev->pm.state) == PANTHOR_DEVICE_PM_STATE_ACTIVE &&
+		    panthor_device_reset_is_pending(ptdev))
+			queue_work(ptdev->reset.wq, &ptdev->reset.work);
+	}
+
+	if (sleep.result)
+		drm_err(&ptdev->base, "System %s failed: %d\n",
+			suspend ? "suspend" : "resume", sleep.result);
+
+	return sleep.result;
+}
+
+int panthor_device_suspend_late(struct device *dev)
+{
+	return panthor_device_system_sleep(dev, true);
+}
+
+int panthor_device_resume_early(struct device *dev)
+{
+	return panthor_device_system_sleep(dev, false);
+}
+
 int panthor_device_suspend(struct device *dev)
 {
 	struct panthor_device *ptdev = dev_get_drvdata(dev);

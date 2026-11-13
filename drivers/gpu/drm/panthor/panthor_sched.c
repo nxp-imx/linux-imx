@@ -2936,6 +2936,37 @@ void panthor_sched_post_reset(struct panthor_device *ptdev, bool reset_failed)
 	}
 }
 
+/* Called on reset.wq, with reset.work disabled and the GPU powered. */
+void panthor_sched_suspend_queues(struct panthor_device *ptdev)
+{
+	struct panthor_scheduler *sched = ptdev->scheduler;
+
+	/* Disabling, unlike cancellation alone, also prevents concurrent requeue. */
+	disable_delayed_work_sync(&sched->tick_work);
+	disable_work_sync(&sched->sync_upd_work);
+	disable_work_sync(&sched->fw_events_work);
+	panthor_sched_pre_reset(ptdev);
+}
+
+/* Called on reset.wq after hardware resume (or a failed suspend). */
+void panthor_sched_resume_queues(struct panthor_device *ptdev, bool failed)
+{
+	struct panthor_scheduler *sched = ptdev->scheduler;
+
+	/* CSG events are stale after unbinding; preserve firmware boot events. */
+	if (failed)
+		atomic_set(&sched->fw_events, 0);
+	else
+		atomic_and(JOB_INT_GLOBAL_IF, &sched->fw_events);
+
+	enable_work(&sched->fw_events_work);
+	enable_work(&sched->sync_upd_work);
+	enable_delayed_work(&sched->tick_work);
+	panthor_sched_post_reset(ptdev, failed);
+	if (!failed)
+		sched_queue_work(sched, fw_events);
+}
+
 static void update_fdinfo_stats(struct panthor_job *job)
 {
 	struct panthor_group *group = job->group;
