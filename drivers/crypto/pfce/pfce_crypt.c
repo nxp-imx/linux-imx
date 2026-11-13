@@ -85,6 +85,9 @@
  * Requests between completion doorbells. The engine keeps a running count of
  * what it has finished, so a doorbell is only needed often enough to bound how
  * long a finished request waits to be noticed, not once per request.
+ *
+ * An upper bound, not the effective value: the interval is clamped against the
+ * in-flight credit at probe, see pfce_alloc_inflight_ring().
  */
 #define PFCE_IRQ_COALESCE	252
 
@@ -332,6 +335,7 @@ struct pfce_stats {
  * @sw_ring: software request ring
  * @batch: descriptors staged in the MU packing area, not yet pushed
  * @since_irq: requests staged since one last asked for a doorbell
+ * @irq_coalesce: requests staged between periodic doorbells, clamped at probe
  * @inflight: requests handed to the engine, awaiting completion
  * @min_push_depth: free credit below which a new batch is not started
  * @consumer: single-threaded worker draining the ring
@@ -398,7 +402,6 @@ struct pfce_dev {
 	struct {
 		u32 slot;	/* next packing slot to fill */
 		u32 mask;	/* slots filled so far */
-		bool has_irq;	/* one of them asks for a doorbell */
 		struct pfce_sw_req *sr[PFCE_BATCH_SIZE];
 	} batch;
 
@@ -407,6 +410,7 @@ struct pfce_dev {
 	 * is to space doorbells out over the request stream as a whole.
 	 */
 	u32 since_irq;
+	u32 irq_coalesce;	/* staged requests between periodic doorbells */
 
 	/*
 	 * Requests the engine has been given but has not finished. The ring is
@@ -1266,9 +1270,8 @@ static bool pfce_stage_one(struct pfce_dev *pfce)
 	 * firmware publishes, so this only trades how promptly a finished
 	 * request is noticed against how often the engine interrupts.
 	 */
-	if (pfce->since_irq >= PFCE_IRQ_COALESCE) {
+	if (pfce->since_irq >= pfce->irq_coalesce) {
 		flag = PFCE_FLAG_POP_IRQ;
-		pfce->batch.has_irq = true;
 		pfce->since_irq = 0;
 	} else {
 		flag = PFCE_FLAG_POP;
@@ -1334,7 +1337,7 @@ static void pfce_flush_batch(struct pfce_dev *pfce)
 	 * descriptor when nothing else is waiting to be staged.
 	 */
 	scoped_guard(spinlock_irqsave, &pfce->lock)
-		tail_of_burst = !pfce->batch.has_irq && !pfce->sw_ring.count;
+		tail_of_burst = !pfce->sw_ring.count;
 
 	/*
 	 * A request queued just after this reads the count will queue the worker
@@ -1402,7 +1405,6 @@ static void pfce_flush_batch(struct pfce_dev *pfce)
 done:
 	pfce->batch.slot = 0;
 	pfce->batch.mask = 0;
-	pfce->batch.has_irq = false;
 }
 
 /*
@@ -2946,6 +2948,20 @@ static int pfce_alloc_inflight_ring(struct pfce_dev *pfce)
 	 * nothing more, which would stall the driver outright.
 	 */
 	pfce->min_push_depth = umin(PFCE_PUSH_MIN_DEPTH, pfce->inflight.credit);
+
+	/*
+	 * The consumer can stop with as many as credit - min_push_depth + 1
+	 * requests in flight, and once it does only a doorbell brings it back,
+	 * so a run that long has to contain a flagged request. Clamping the
+	 * interval to credit - min_push_depth guarantees that.
+	 *
+	 * At the usual credit this costs almost nothing, 248 requests between
+	 * doorbells instead of 252. On a part whose FIFO is barely deeper than
+	 * a batch the clamp reaches zero and every descriptor asks for one,
+	 * which is the intended trade: correctness over interrupt count.
+	 */
+	pfce->irq_coalesce = umin(PFCE_IRQ_COALESCE,
+				  pfce->inflight.credit - pfce->min_push_depth);
 
 	/*
 	 * One entry more than the credit allows in flight: a head/tail ring can
