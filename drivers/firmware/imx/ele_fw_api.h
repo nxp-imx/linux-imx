@@ -22,7 +22,7 @@
 #define ELE_GET_RANDOM_REQ		0xCD
 #define ELE_GET_RANDOM_REQ_SZ		0x10
 #define ELE_GET_RANDOM_RSP_SZ		0x08
-#define ELE_RNG_MAX_SIZE		16
+#define ELE_RNG_MAX_SIZE		32
 
 int ele_init_fw(struct se_if_priv *priv);
 int ele_get_random(struct se_if_priv *priv, void *data, size_t len);
