@@ -23,6 +23,14 @@ int ele_trng_init(struct se_if_priv *priv)
 	trng.rng.name    = "ele-trng";
 	trng.rng.read    = ele_get_hwrng;
 	trng.rng.priv    = (unsigned long)&trng;
+
+	/*
+	 * Credit full entropy in both modes: with and without reseed.
+	 * The kernel credits hwrng input only until the CRNG is initialised
+	 * (POOL_READY_BITS = 256 bits, see credit_init_bits() in
+	 * drivers/char/random.c), which the 256-bit security strength of
+	 * the ELE DRBG covers even without a reseed.
+	 */
 	trng.rng.quality = 1024;
 
 	dev_dbg(priv->dev, "registering ele-trng\n");
@@ -48,5 +56,10 @@ int ele_get_hwrng(struct hwrng *rng,
 {
 	struct ele_trng *trng = (struct ele_trng *)rng->priv;
 
-	return ele_get_random(trng->priv, data, len);
+	/*
+	 * Return at most ELE_RNG_MAX_SIZE (32) bytes per ELE call;
+	 * the hwrng core calls again for more.
+	 */
+	return ele_get_random(trng->priv, data,
+			      min_t(size_t, len, ELE_RNG_MAX_SIZE));
 }
