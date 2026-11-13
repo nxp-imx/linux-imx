@@ -194,6 +194,7 @@ enum pfce_sr_state {
  * @digestlen: length of the digest at @digest
  * @status_buf: status buffer firmware writes on failure
  * @status_buf_dma: DMA address of @status_buf
+ * @irq: true when the descriptor asks for a completion doorbell
  *
  * Each slot owns its status buffer, so slots do not have to be recycled in
  * lockstep with the engine.
@@ -220,6 +221,7 @@ struct pfce_sw_req {
 
 	u32 req_id;
 	u32 cryptlen;
+	bool irq;
 
 	struct scatterlist *src_sg;
 	struct scatterlist *dst_sg;
@@ -264,6 +266,13 @@ struct pfce_sw_req {
  * @no_key_slot: transforms that found every engine key slot taken
  * @fallback: requests served in software, counted per pfce_fb_reason
  * @push_rt: successful round-trips per bucket, bucketed by pfce_lat_bucket()
+ * @exit_wait_irq: consumer exits that left a flagged request in flight
+ * @exit_blocked: consumer exits with a request ready in the ring that could
+ *	not be pushed, and nothing flagged in flight
+ * @exit_empty: consumer exits with the ring empty and nothing flagged in
+ *	flight
+ * @exit_no_irq: consumer exits with nothing flagged in flight while the
+ *	producer is still publishing a slot
  *
  * @fallback says how much of the traffic the engine never saw, and the
  * breakdown says whether that is worth acting on: "unaligned" and "too_big"
@@ -287,6 +296,13 @@ struct pfce_sw_req {
  * is what says whether it happened again. Anything other than zero means the
  * ring accounting is wrong and the report should not be trusted.
  *
+ * The exit counters say whether a completion is still on its way each time
+ * the consumer goes idle with requests in flight. Once the producer has
+ * stopped, only a doorbell brings the consumer back, so @exit_blocked and
+ * @exit_empty should stay at zero: either means the engine will finish
+ * requests that are never reaped. @exit_no_irq is benign, because publishing
+ * the slot kicks the consumer.
+ *
  * Everything except @enospc and @slot_busy is only ever touched by the
  * consumer, which is single-threaded, so those need no locking. The two
  * producer-side counters are incremented from any CPU.
@@ -297,6 +313,10 @@ struct pfce_stats {
 	u64 pushes;
 	u64 irqs;
 	u64 reaped;
+	u64 exit_wait_irq;
+	u64 exit_blocked;
+	u64 exit_empty;
+	u64 exit_no_irq;
 	atomic64_t enospc;
 	atomic64_t slot_busy;
 	atomic64_t no_key_slot;
@@ -400,6 +420,7 @@ struct pfce_dev {
 		u32 head;	/* where the consumer appends */
 		u32 tail;	/* where the reaper takes */
 		u32 count;	/* handed over, not yet reaped */
+		u32 irq_count;	/* of those, how many ask for a doorbell */
 		u32 credit;	/* how many may be in flight at once */
 		u32 last_reaped_id;
 	} inflight;
@@ -1253,6 +1274,7 @@ static bool pfce_stage_one(struct pfce_dev *pfce)
 		flag = PFCE_FLAG_POP;
 		pfce->since_irq++;
 	}
+	sr->irq = flag == PFCE_FLAG_POP_IRQ;
 
 	if (pfce_is_plain_hash(sr->chain_mode)) {
 		pfce_msg_hash_pack(&pfce->transport.mu, sr->hash_algo,
@@ -1320,6 +1342,7 @@ static void pfce_flush_batch(struct pfce_dev *pfce)
 	 */
 	if (tail_of_burst) {
 		pfce_msg_set_irq(&pfce->transport.mu, last);
+		pfce->batch.sr[last]->irq = true;
 		pfce->since_irq = 0;
 	}
 
@@ -1371,6 +1394,8 @@ static void pfce_flush_batch(struct pfce_dev *pfce)
 			pfce->inflight.head = (pfce->inflight.head + 1) %
 					      pfce->inflight.ring_size;
 			pfce->inflight.count++;
+			if (sr->irq)
+				pfce->inflight.irq_count++;
 		}
 	}
 
@@ -1408,6 +1433,8 @@ static void pfce_reap(struct pfce_dev *pfce)
 			pfce->inflight.tail = (pfce->inflight.tail + 1) %
 					      pfce->inflight.ring_size;
 			pfce->inflight.count--;
+			if (sr->irq)
+				pfce->inflight.irq_count--;
 			pfce->inflight.last_reaped_id = sr->req_id;
 		}
 
@@ -1518,8 +1545,23 @@ static void pfce_consumer_work(struct work_struct *work)
 	}
 
 	if (pfce_id_after(pfce_msg_done_id(&pfce->transport.mu),
-			  pfce->inflight.last_reaped_id))
+			  pfce->inflight.last_reaped_id)) {
 		queue_work(pfce->consumer.wq, &pfce->consumer.work);
+		return;
+	}
+
+	scoped_guard(spinlock_irqsave, &pfce->lock) {
+		struct pfce_sw_req *t = &pfce->sw_ring.slot[pfce->sw_ring.tail];
+
+		if (pfce->inflight.irq_count)
+			pfce->stats.exit_wait_irq++;
+		else if (pfce->sw_ring.count && t->state == SR_QUEUED)
+			pfce->stats.exit_blocked++;
+		else if (!pfce->sw_ring.count)
+			pfce->stats.exit_empty++;
+		else
+			pfce->stats.exit_no_irq++;
+	}
 }
 
 /*
@@ -2603,6 +2645,8 @@ static int pfce_stats_show(struct seq_file *sf, void *data)
 	u64 pushes = pfce->stats.pushes;
 	u64 requests = 0;
 	u64 fallback = 0;
+	u32 inflight, irq_inflight, queued, done_unreaped = 0;
+	u32 done_id, last_reaped_id;
 	u32 dirty;
 	u32 i;
 
@@ -2614,6 +2658,45 @@ static int pfce_stats_show(struct seq_file *sf, void *data)
 	seq_printf(sf, "enospc\t\t%lld\n", atomic64_read(&pfce->stats.enospc));
 	seq_printf(sf, "slot_busy\t%lld\n",
 		   atomic64_read(&pfce->stats.slot_busy));
+	seq_printf(sf, "exit_wait_irq\t%llu\n", pfce->stats.exit_wait_irq);
+	seq_printf(sf, "exit_blocked\t%llu\n", pfce->stats.exit_blocked);
+	seq_printf(sf, "exit_empty\t%llu\n", pfce->stats.exit_empty);
+	seq_printf(sf, "exit_no_irq\t%llu\n", pfce->stats.exit_no_irq);
+
+	/*
+	 * Read the finished id under the lock, so it cannot go stale against
+	 * the tail the walk below starts from: a reap landing in between would
+	 * advance the tail past requests this id still covers, and the count
+	 * would come out low in exactly the stalled case it is meant to show.
+	 *
+	 * The walk stops at the first request the engine has not finished, so
+	 * it normally ends at once. A stall is the case where it does not, and
+	 * there it runs the length of the in-flight ring, bounded by the
+	 * credit. That is a few hundred integer comparisons on a debugfs read,
+	 * which is not worth restructuring the lock for.
+	 */
+	scoped_guard(spinlock_irqsave, &pfce->lock) {
+		done_id = pfce_msg_done_id(&pfce->transport.mu);
+		inflight = pfce->inflight.count;
+		irq_inflight = pfce->inflight.irq_count;
+		queued = pfce->sw_ring.count;
+		last_reaped_id = pfce->inflight.last_reaped_id;
+		for (i = 0; i < inflight; i++) {
+			u32 idx = (pfce->inflight.tail + i) % pfce->inflight.ring_size;
+			struct pfce_sw_req *sr = pfce->inflight.ring[idx];
+
+			if (pfce_id_after(sr->req_id, done_id))
+				break;
+			done_unreaped++;
+		}
+	}
+
+	seq_printf(sf, "inflight\t%u\n", inflight);
+	seq_printf(sf, "irq_inflight\t%u\n", irq_inflight);
+	seq_printf(sf, "done_unreaped\t%u\n", done_unreaped);
+	seq_printf(sf, "queued\t\t%u\n", queued);
+	seq_printf(sf, "done_id\t\t0x%08x\n", done_id);
+	seq_printf(sf, "last_reaped_id\t0x%08x\n", last_reaped_id);
 
 	/*
 	 * Firmware owns the caches, so there is no free count to report: the
@@ -2722,6 +2805,10 @@ static ssize_t pfce_stats_write(struct file *file, const char __user *buf,
 	pfce->stats.pushes = 0;
 	pfce->stats.irqs = 0;
 	pfce->stats.reaped = 0;
+	pfce->stats.exit_wait_irq = 0;
+	pfce->stats.exit_blocked = 0;
+	pfce->stats.exit_empty = 0;
+	pfce->stats.exit_no_irq = 0;
 	atomic64_set(&pfce->stats.enospc, 0);
 	atomic64_set(&pfce->stats.slot_busy, 0);
 	atomic64_set(&pfce->stats.no_key_slot, 0);
