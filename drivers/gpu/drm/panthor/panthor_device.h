@@ -286,6 +286,10 @@ int panthor_device_mmap_io(struct panthor_device *ptdev,
 
 int panthor_device_resume(struct device *dev);
 int panthor_device_suspend(struct device *dev);
+int panthor_device_system_suspend(struct device *dev);
+int panthor_device_system_resume(struct device *dev);
+int panthor_device_suspend_late(struct device *dev);
+int panthor_device_resume_early(struct device *dev);
 
 static inline int panthor_device_resume_and_get(struct panthor_device *ptdev)
 {
