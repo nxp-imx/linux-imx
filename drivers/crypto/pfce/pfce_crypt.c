@@ -270,12 +270,15 @@ struct pfce_sw_req {
  * @fallback: requests served in software, counted per pfce_fb_reason
  * @push_rt: successful round-trips per bucket, bucketed by pfce_lat_bucket()
  * @exit_wait_irq: consumer exits that left a flagged request in flight
- * @exit_blocked: consumer exits with a request ready in the ring that could
- *	not be pushed, and nothing flagged in flight
+ * @exit_blocked: consumer exits with a request ready in the ring that is
+ *	held back because less than @min_push_depth credit is free, and nothing
+ *	flagged in flight
  * @exit_empty: consumer exits with the ring empty and nothing flagged in
  *	flight
  * @exit_no_irq: consumer exits with nothing flagged in flight while the
- *	producer is still publishing a slot
+ *	producer is still publishing a slot, or has published one after staging
+ *	stopped with credit to spare
+ * @stall_warned: a stalled exit has already been reported
  *
  * @fallback says how much of the traffic the engine never saw, and the
  * breakdown says whether that is worth acting on: "unaligned" and "too_big"
@@ -303,8 +306,14 @@ struct pfce_sw_req {
  * the consumer goes idle with requests in flight. Once the producer has
  * stopped, only a doorbell brings the consumer back, so @exit_blocked and
  * @exit_empty should stay at zero: either means the engine will finish
- * requests that are never reaped. @exit_no_irq is benign, because publishing
- * the slot kicks the consumer.
+ * requests that are never reaped. A ready request only counts as
+ * @exit_blocked when the consumer is held back by credit; with credit to
+ * spare it was published after staging stopped, and is @exit_no_irq.
+ * @exit_no_irq is benign, because publishing the slot kicks the consumer.
+ *
+ * The first stalled exit is also reported to the log, once, so the failure
+ * is not silent. @stall_warned is what makes it one-shot, and is cleared
+ * when the counters are reset so a later run can report again.
  *
  * Everything except @enospc and @slot_busy is only ever touched by the
  * consumer, which is single-threaded, so those need no locking. The two
@@ -320,6 +329,7 @@ struct pfce_stats {
 	u64 exit_blocked;
 	u64 exit_empty;
 	u64 exit_no_irq;
+	bool stall_warned;
 	atomic64_t enospc;
 	atomic64_t slot_busy;
 	atomic64_t no_key_slot;
@@ -1523,6 +1533,8 @@ static void pfce_consumer_work(struct work_struct *work)
 {
 	struct pfce_dev *pfce = container_of(work, struct pfce_dev,
 					     consumer.work);
+	u32 inflight = 0, queued = 0, last_reaped_id = 0;
+	bool stalled = false;
 
 	/* Reap first: it frees the credit the staging below needs. */
 	pfce_reap(pfce);
@@ -1552,18 +1564,55 @@ static void pfce_consumer_work(struct work_struct *work)
 		return;
 	}
 
+	/*
+	 * Nothing flagged in flight, with either a request held back because
+	 * less than min_push_depth credit is free or an empty ring, means no
+	 * doorbell is coming and these requests will not be reaped. A ready
+	 * request with credit to spare is not a stall: it was published after
+	 * staging stopped, and publishing it kicks the consumer.
+	 *
+	 * The doorbell interval is clamped below the longest run the consumer
+	 * can stop on and the tail of a burst is always flagged, so neither
+	 * stall is reachable unless that reasoning is wrong. Say so once,
+	 * because the alternative is a silent hang of the caller.
+	 */
 	scoped_guard(spinlock_irqsave, &pfce->lock) {
 		struct pfce_sw_req *t = &pfce->sw_ring.slot[pfce->sw_ring.tail];
 
-		if (pfce->inflight.irq_count)
+		if (pfce->inflight.irq_count) {
 			pfce->stats.exit_wait_irq++;
-		else if (pfce->sw_ring.count && t->state == SR_QUEUED)
+		} else if (pfce->sw_ring.count && t->state == SR_QUEUED &&
+			   pfce->inflight.credit - pfce->inflight.count <
+			   pfce->min_push_depth) {
 			pfce->stats.exit_blocked++;
-		else if (!pfce->sw_ring.count)
+			stalled = true;
+		} else if (!pfce->sw_ring.count) {
 			pfce->stats.exit_empty++;
-		else
+			stalled = true;
+		} else {
 			pfce->stats.exit_no_irq++;
+		}
+
+		/* Report the first one only, but keep counting all of them. */
+		if (stalled) {
+			stalled = !pfce->stats.stall_warned;
+			pfce->stats.stall_warned = true;
+			inflight = pfce->inflight.count;
+			queued = pfce->sw_ring.count;
+			last_reaped_id = pfce->inflight.last_reaped_id;
+		}
 	}
+
+	/*
+	 * Outside the lock: a stalled exit is a driver bug rather than corrupt
+	 * accounting, so it is reported without a splat, which would trip
+	 * panic_on_warn for a condition the counters already record.
+	 */
+	if (stalled)
+		dev_warn(pfce->dev,
+			 "consumer idle with %u in flight, %u queued and no doorbell armed, done_id 0x%08x, last reaped 0x%08x\n",
+			 inflight, queued, pfce_msg_done_id(&pfce->transport.mu),
+			 last_reaped_id);
 }
 
 /*
@@ -2811,6 +2860,7 @@ static ssize_t pfce_stats_write(struct file *file, const char __user *buf,
 	pfce->stats.exit_blocked = 0;
 	pfce->stats.exit_empty = 0;
 	pfce->stats.exit_no_irq = 0;
+	pfce->stats.stall_warned = false;
 	atomic64_set(&pfce->stats.enospc, 0);
 	atomic64_set(&pfce->stats.slot_busy, 0);
 	atomic64_set(&pfce->stats.no_key_slot, 0);
