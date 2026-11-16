@@ -280,9 +280,28 @@ static void viv_fence_release(struct dma_fence *fence)
 {
     struct viv_fence         *f        = (struct viv_fence *)fence;
     struct viv_sync_timeline *timeline = f->parent;
+    unsigned long             flags;
 
-    if (f->signal)
+    if (f->signal) {
+        gcsSIGNAL *signal = f->signal_obj;
+
+        /*
+         * signal->fence is a weak (non-owning) back pointer. Clear it if it
+         * still points to this fence so that gckOS_Signal() never touches a
+         * freed fence. The signal object is still valid here because this
+         * fence holds a reference on it until gckOS_DestroySignal() below.
+         */
+        spin_lock_irqsave(&signal->lock, flags);
+
+        if (signal->fence == fence)
+            signal->fence = NULL;
+
+        spin_unlock_irqrestore(&signal->lock, flags);
+
         gckOS_DestroySignal(timeline->os, f->signal);
+        f->signal     = NULL;
+        f->signal_obj = NULL;
+    }
 
     kfree(fence);
 }
@@ -300,8 +319,8 @@ struct dma_fence *viv_fence_create(struct viv_sync_timeline *timeline, gcsSIGNAL
 {
     gceSTATUS         status;
     struct viv_fence *fence;
-    struct dma_fence *old_fence = NULL;
     unsigned int      seqno;
+    bool              linked;
 
     fence = kzalloc(sizeof(*fence), gcdNOWARN | GFP_KERNEL);
 
@@ -319,6 +338,8 @@ struct dma_fence *viv_fence_create(struct viv_sync_timeline *timeline, gcsSIGNAL
         return NULL;
     }
 
+    fence->signal_obj = signal;
+
     spin_lock_init(&fence->lock);
 
     fence->parent = timeline;
@@ -332,30 +353,39 @@ struct dma_fence *viv_fence_create(struct viv_sync_timeline *timeline, gcsSIGNAL
                    seqno);
 
     /*
-     * Reference fence in signal.
-     * Be aware of recursive reference!!
+     * Link fence in signal so that gckOS_Signal() can signal it.
+     *
+     * The link is a WEAK reference: the signal does NOT hold a reference on
+     * the fence. The fence already holds a reference on the signal (see
+     * gckOS_MapSignal above), so a strong reference in the other direction
+     * creates a reference cycle (signal <-> fence). With that cycle, a
+     * signal that is never signaled (for example an exportable Vulkan
+     * semaphore that is created and destroyed without being submitted)
+     * keeps both the gcsSIGNAL and the viv_fence alive forever, even after
+     * the sync_file fd is closed and the owning process exits.
+     *
+     * viv_fence_release() clears this pointer, and gckOS_Signal() only uses
+     * it after a successful kref_get_unless_zero().
+     *
+     * If an older fence is still linked it is simply replaced; it stays
+     * alive through its own sync_file references and still sees the signal
+     * state through its own signal reference (viv_fence_signaled).
+     *
+     * The reference returned to the caller is the dma_fence_init() one.
      */
     spin_lock(&signal->lock);
 
-    if (signal->fence) {
-        old_fence     = signal->fence;
-        signal->fence = NULL;
-    }
+    linked = !signal->done;
 
-    if (!signal->done) {
+    if (linked)
         signal->fence = (struct dma_fence *)fence;
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 9, 68)
-        dma_fence_get((struct dma_fence *)fence);
-#        endif
-    }
+    else
+        signal->fence = NULL;
 
     spin_unlock(&signal->lock);
 
-    if (old_fence)
-        dma_fence_put(old_fence);
-
-    if (!signal->fence) {
+    /* Use the local flag, signal->fence may already be cleared by gckOS_Signal. */
+    if (!linked) {
         /* Fence already signaled. */
         gckOS_DestroySignal(timeline->os, fence->signal);
         fence->signal = NULL;

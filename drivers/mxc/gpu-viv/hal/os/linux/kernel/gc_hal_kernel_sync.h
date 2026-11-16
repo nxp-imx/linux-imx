@@ -131,6 +131,13 @@ struct viv_fence {
 
     /* link with signal. */
     gctSIGNAL                 signal;
+
+    /*
+     * Kernel object of 'signal'. Valid as long as 'signal' is non-NULL,
+     * because the fence holds a reference on the signal. Used on release
+     * to clear the weak back pointer signal->fence.
+     */
+    gcsSIGNAL                *signal_obj;
 };
 
 struct viv_sync_timeline *viv_sync_timeline_create(const char *name, gckOS Os);
