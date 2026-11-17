@@ -458,6 +458,7 @@ _IMX952_DTB_OUTS = [
     "arch/arm64/boot/dts/freescale/imx952-evk-os08a20-isp-lvds-two-disp.dtb",
     "arch/arm64/boot/dts/freescale/imx952-evk-jdi-wuxga-lvds-panel.dtb",
     "arch/arm64/boot/dts/freescale/imx952-evk-lt9611uxc.dtb",
+    "arch/arm64/boot/dts/freescale/imx952-evk-lt9611uxc-os08a20.dtb",
     "arch/arm64/boot/dts/freescale/imx952-evk-rm692c9.dtb",
     "arch/arm64/boot/dts/freescale/imx952-evk-kd123c02.dtb",
     "arch/arm64/boot/dts/freescale/imx952-evk-adv7535-ap1302-csi0-4lanes.dtb",
