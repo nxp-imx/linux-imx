@@ -446,6 +446,7 @@ _IMX95_DTB_OUTS = [
     "arch/arm64/boot/dts/freescale/imx95-19x19-evk-os08a20-isp-adv7535-cs42888.dtb",
     "arch/arm64/boot/dts/freescale/imx95-19x19-evk-adv7535-rpmsg.dtb",
     "arch/arm64/boot/dts/freescale/imx95-19x19-evk-lt9611uxc-ap1302.dtb",
+    "arch/arm64/boot/dts/freescale/imx95-19x19-evk-lt9611uxc-os08a20.dtb",
     "arch/arm64/boot/dts/freescale/imx95-19x19-evk-dsi-serdes.dtb",
     "arch/arm64/boot/dts/freescale/imx95-19x19-evk-sof-wm8962-adv7535.dtb",
     "arch/arm64/boot/dts/freescale/imx95-19x19-evk-sdwifi.dtb",
@@ -458,6 +459,7 @@ _IMX95_DTB_OUTS = [
     "arch/arm64/boot/dts/freescale/imx95-15x15-evk-adv7535-aud-hat.dtb",
     "arch/arm64/boot/dts/freescale/imx95-15x15-evk-adv7535-mqs.dtb",
     "arch/arm64/boot/dts/freescale/imx95-15x15-evk-lt9611uxc-ap1302.dtb",
+    "arch/arm64/boot/dts/freescale/imx95-15x15-evk-lt9611uxc-os08a20.dtb",
     "arch/arm64/boot/dts/freescale/imx95-15x15-evk-boe-wxga-lvds1-panel.dtb",
 
     # 15x15 FRDM board variants
