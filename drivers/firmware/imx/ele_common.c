@@ -242,9 +242,11 @@ void se_if_rx_callback(struct mbox_client *mbox_cl, void *msg)
 	u32 rx_msg_sz;
 
 	priv = dev_get_drvdata(dev);
+	if (!priv)
+		return;
 
 	/* The function can be called with NULL msg */
-	if (!msg) {
+	if (IS_ERR_OR_NULL(msg)) {
 		dev_err(dev, "Message is invalid\n");
 		return;
 	}
@@ -267,6 +269,25 @@ void se_if_rx_callback(struct mbox_client *mbox_cl, void *msg)
 	/* Incoming command: wake up the receiver if any. */
 	if (header->tag == priv->if_defs->cmd_tag) {
 		se_clbk_hdl = &priv->cmd_receiver_clbk_hdl;
+
+		/*
+		 * The command receiver installs rx_msg and dev_ctx from
+		 * SE_IOCTL_ENABLE_CMD_RCV. FW can send a storage command
+		 * before that happens, for example while nvm_daemon is still
+		 * starting up and has sent STORAGE_OPEN but not yet registered.
+		 * Test both fields under clbk_rx_lock and drop the command if
+		 * no receiver is registered, rather than copying into a NULL
+		 * buffer from interrupt context.
+		 */
+		spin_lock_irqsave(&priv->clbk_rx_lock, flags);
+		if (!se_clbk_hdl->dev_ctx || !se_clbk_hdl->rx_msg) {
+			spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
+			dev_warn_ratelimited(dev,
+					     "No command receiver registered for message: %.8x\n",
+					     *((u32 *)header));
+			return;
+		}
+
 		dev_dbg(dev,
 			"Selecting cmd receiver:%s for mesg header:0x%x.",
 			se_clbk_hdl->dev_ctx->devname,
@@ -288,6 +309,7 @@ void se_if_rx_callback(struct mbox_client *mbox_cl, void *msg)
 		se_clbk_hdl->rx_msg_sz = rx_msg_sz;
 		memcpy(se_clbk_hdl->rx_msg, msg, se_clbk_hdl->rx_msg_sz);
 		complete(&se_clbk_hdl->done);
+		spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
 	} else if (header->tag == priv->if_defs->rsp_tag) {
 		/* Size mismatch expected. */
 		bool sz_mismatch = exception_for_size(priv, header);
