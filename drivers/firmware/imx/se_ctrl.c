@@ -2330,9 +2330,25 @@ static int se_if_fops_close(struct inode *nd, struct file *fp)
 
 	/* check if this device was registered as command receiver. */
 	if (priv->cmd_receiver_clbk_hdl.dev_ctx == dev_ctx) {
+		void *rx_msg;
+		unsigned long flags;
+
+		/*
+		 * se_if_rx_callback() tests dev_ctx and rx_msg under
+		 * clbk_rx_lock before copying a firmware command into the
+		 * buffer. Retire both under the same lock so the interrupt
+		 * handler cannot pass that test and then write into memory
+		 * this function is about to free, and free the buffer only
+		 * after the lock has been dropped.
+		 */
+		spin_lock_irqsave(&priv->clbk_rx_lock, flags);
 		priv->cmd_receiver_clbk_hdl.dev_ctx = NULL;
-		kfree(priv->cmd_receiver_clbk_hdl.rx_msg);
+		rx_msg = priv->cmd_receiver_clbk_hdl.rx_msg;
 		priv->cmd_receiver_clbk_hdl.rx_msg = NULL;
+		priv->cmd_receiver_clbk_hdl.rx_msg_sz = 0;
+		spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
+
+		kfree(rx_msg);
 	}
 
 	se_dev_ctx_shared_mem_cleanup(dev_ctx);
@@ -2365,17 +2381,36 @@ static long se_ioctl(struct file *fp, unsigned int cmd, unsigned long arg)
 	switch (cmd) {
 	case SE_IOCTL_ENABLE_CMD_RCV:
 		if (!priv->cmd_receiver_clbk_hdl.dev_ctx) {
-			if (!priv->cmd_receiver_clbk_hdl.rx_msg) {
-				priv->cmd_receiver_clbk_hdl.rx_msg
-					= kzalloc(MAX_NVM_MSG_LEN,
-						  GFP_KERNEL);
-				if (!priv->cmd_receiver_clbk_hdl.rx_msg) {
-					err = -ENOMEM;
-					break;
-				}
+			void *stale_rx_msg;
+			unsigned long flags;
+			void *rx_msg;
+
+			rx_msg = kzalloc(MAX_NVM_MSG_LEN, GFP_KERNEL);
+			if (!rx_msg) {
+				err = -ENOMEM;
+				break;
 			}
+			/*
+			 * Publish the buffer before the context, under
+			 * clbk_rx_lock, so se_if_rx_callback() can never see a
+			 * registered receiver whose buffer is not there yet.
+			 * The handler tests both under this lock.
+			 */
+			spin_lock_irqsave(&priv->clbk_rx_lock, flags);
+			if (priv->cmd_receiver_clbk_hdl.dev_ctx) {
+				spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
+				kfree(rx_msg);
+				err = -EBUSY;
+				break;
+			}
+			stale_rx_msg = priv->cmd_receiver_clbk_hdl.rx_msg;
+			priv->cmd_receiver_clbk_hdl.rx_msg = rx_msg;
 			priv->cmd_receiver_clbk_hdl.rx_msg_sz = MAX_NVM_MSG_LEN;
 			priv->cmd_receiver_clbk_hdl.dev_ctx = dev_ctx;
+			spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
+
+			/* No receiver was registered, so nothing can be using it. */
+			kfree(stale_rx_msg);
 			se_dump_to_logfl(dev_ctx,
 					SE_DUMP_KDEBUG_BUFS, 0,
 					"IOCTL: %s", "SE_IOCTL_ENABLE_CMD_RCV");
