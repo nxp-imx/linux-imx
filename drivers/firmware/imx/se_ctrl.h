@@ -11,7 +11,6 @@
 #include <linux/mailbox_client.h>
 #include <uapi/linux/se_ioctl.h>
 
-#include "se_msg_sqfl_ctrl.h"
 
 #define MAX_FW_LOAD_RETRIES		50
 
@@ -172,7 +171,18 @@ struct se_if_priv {
 	 * Accessed from both process and ISR context → use atomic ops.
 	 */
 	atomic_t fw_busy;
-	struct se_msg_seq_ctrl se_msg_sq_ctl;
+	/*
+	 * Reservation for a multi-message flow that must not be
+	 * interleaved with other commands, such as the voltage change.
+	 * msg_excl_owner names the task holding it, published under
+	 * msg_excl_lock and read locklessly by ele_msg_send_rcv().
+	 * msg_excl_flow_lock serialises the flows themselves.
+	 */
+	struct {
+		struct mutex msg_excl_flow_lock;
+		spinlock_t msg_excl_lock;
+		struct task_struct *msg_excl_owner;
+	} msg_excl_flow;
 
 	struct mbox_client se_mb_cl;
 	struct mbox_chan *tx_chan, *rx_chan;
@@ -213,5 +223,7 @@ char *get_se_if_name(u8 se_if_id);
 int get_shared_mem_slot(struct se_if_device_ctx *dev_ctx, u32 flags,
 			u32 length, dma_addr_t *ele_dma_addr, void **ptr);
 void se_dev_ctx_shared_mem_cleanup(struct se_if_device_ctx *dev_ctx);
+int se_reserve_msg_if(struct se_if_priv *priv);
+void se_release_msg_if(struct se_if_priv *priv);
 u32 se_get_rcv_msg_timeout(struct se_if_device_ctx *dev_ctx);
 #endif
