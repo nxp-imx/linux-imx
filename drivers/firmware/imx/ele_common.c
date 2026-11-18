@@ -228,20 +228,6 @@ int ele_msg_send_rcv(struct se_if_device_ctx *dev_ctx,
 	int err;
 
 	/*
-	 * A flow that reserved the interface via se_reserve_msg_if() owns it
-	 * until it releases it. Reject a command from any other task rather
-	 * than blocking it here: the owner may be waiting on FW, and FW may
-	 * in turn be waiting on one of our other tasks, so blocking would
-	 * let the two wait on each other.
-	 */
-	msg_excl_owner = READ_ONCE(priv->msg_excl_flow.msg_excl_owner);
-	if (msg_excl_owner && msg_excl_owner != current) {
-		dev_dbg(priv->dev, "%s: SE interface reserved by another flow\n",
-			dev_ctx->devname);
-		return -EBUSY;
-	}
-
-	/*
 	 * A user-space context runs with the long receive timeout, so the
 	 * current holder of this lock can legitimately own it for that whole
 	 * period while it waits for firmware. mutex_lock() would wait in
@@ -256,6 +242,41 @@ int ele_msg_send_rcv(struct se_if_device_ctx *dev_ctx,
 	err = mutex_lock_killable(&priv->se_if_cmd_lock);
 	if (err)
 		return err;
+
+	/*
+	 * A flow that reserved the interface via se_reserve_msg_if() owns it
+	 * until it releases it, because firmware must see that flow's
+	 * messages with nothing in between. The owner has to be tested with
+	 * se_if_cmd_lock held: a reservation can be published while this task
+	 * is waiting for the lock, so a test made before acquiring it can go
+	 * stale and let a command through in the middle of the reserved
+	 * sequence.
+	 *
+	 * Drop the lock and wait for the reservation to be released rather
+	 * than failing the command. The reserving flows are short, do not
+	 * wait on any user-space task, and only run on the internal context
+	 * with its short deadline, so waiting here cannot close a cycle with
+	 * firmware. The wait is killable so a task being killed still leaves
+	 * promptly.
+	 */
+	while (true) {
+		msg_excl_owner = READ_ONCE(priv->msg_excl_flow.msg_excl_owner);
+		if (!msg_excl_owner || msg_excl_owner == current)
+			break;
+
+		mutex_unlock(&priv->se_if_cmd_lock);
+		dev_dbg(priv->dev,
+			"%s: SE interface reserved by another flow, waiting\n",
+			dev_ctx->devname);
+
+		if (wait_event_killable(priv->msg_excl_flow.msg_excl_wq,
+					!READ_ONCE(priv->msg_excl_flow.msg_excl_owner)))
+			return -EINTR;
+
+		err = mutex_lock_killable(&priv->se_if_cmd_lock);
+		if (err)
+			return err;
+	}
 
 	if (atomic_read(&priv->fw_busy)) {
 		dev_dbg(priv->dev, "%s: ELE became unresponsive while waiting for mutex\n",

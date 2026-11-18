@@ -707,8 +707,8 @@ static const struct attribute_group se_dev_attr_group = {
  *
  * Used by a flow that sends several messages which FW must see together,
  * such as the voltage change. While the reservation is held,
- * ele_msg_send_rcv() accepts commands only from the owning task and
- * returns -EBUSY to every other caller, instead of making it wait. A
+ * ele_msg_send_rcv() accepts commands only from the owning task; any
+ * other caller waits killably until the reservation is released. A
  * second such flow sleeps here until the current owner releases.
  *
  * May sleep. Every call must be paired with se_release_msg_if().
@@ -774,6 +774,8 @@ void se_release_msg_if(struct se_if_priv *priv)
 	spin_lock_irqsave(&priv->msg_excl_flow.msg_excl_lock, flags);
 	priv->msg_excl_flow.msg_excl_owner = NULL;
 	spin_unlock_irqrestore(&priv->msg_excl_flow.msg_excl_lock, flags);
+	/* Let commands that were waiting for the interface proceed. */
+	wake_up_all(&priv->msg_excl_flow.msg_excl_wq);
 	mutex_unlock(&priv->msg_excl_flow.msg_excl_flow_lock);
 }
 
@@ -2793,6 +2795,7 @@ static int se_if_probe(struct platform_device *pdev)
 	spin_lock_init(&priv->clbk_rx_lock);
 	mutex_init(&priv->msg_excl_flow.msg_excl_flow_lock);
 	spin_lock_init(&priv->msg_excl_flow.msg_excl_lock);
+	init_waitqueue_head(&priv->msg_excl_flow.msg_excl_wq);
 	priv->msg_excl_flow.msg_excl_owner = NULL;
 
 	/*
