@@ -182,6 +182,8 @@ struct se_if_priv {
 		struct mutex msg_excl_flow_lock;
 		spinlock_t msg_excl_lock;
 		struct task_struct *msg_excl_owner;
+		/* Woken when a reservation is released. */
+		wait_queue_head_t msg_excl_wq;
 	} msg_excl_flow;
 
 	struct mbox_client se_mb_cl;
