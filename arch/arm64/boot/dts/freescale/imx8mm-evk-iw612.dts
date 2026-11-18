@@ -7,3 +7,8 @@
 &usdhc1 {
 	status = "disabled";
 };
+
+/* open uart3 for IW612 BT function */
+&uart3 {
+    status = "okay";
+};
