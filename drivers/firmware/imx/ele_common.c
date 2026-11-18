@@ -241,12 +241,27 @@ int ele_msg_send_rcv(struct se_if_device_ctx *dev_ctx,
 		return -EBUSY;
 	}
 
-	guard(mutex)(&priv->se_if_cmd_lock);
+	/*
+	 * A user-space context runs with the long receive timeout, so the
+	 * current holder of this lock can legitimately own it for that whole
+	 * period while it waits for firmware. mutex_lock() would wait in
+	 * TASK_UNINTERRUPTIBLE, which keeps a task that is being killed in D
+	 * state for the holder's entire deadline, delays service shutdown and
+	 * reboot, and is reported by the hung-task watchdog. Wait killably
+	 * instead: only a fatal signal aborts the acquisition, so the power
+	 * management freezer's fake signals still cannot abort firmware
+	 * authentication or the IMEM swap, and the driver's internal context
+	 * only ever holds the lock for the short default timeout anyway.
+	 */
+	err = mutex_lock_killable(&priv->se_if_cmd_lock);
+	if (err)
+		return err;
 
 	if (atomic_read(&priv->fw_busy)) {
 		dev_dbg(priv->dev, "%s: ELE became unresponsive while waiting for mutex\n",
 			dev_ctx->devname);
-		return -EBUSY;
+		err = -EBUSY;
+		goto unlock;
 	}
 
 	/* Capture request timer */
@@ -294,6 +309,9 @@ int ele_msg_send_rcv(struct se_if_device_ctx *dev_ctx,
 exit:
 	priv->waiting_rsp_clbk_hdl.rx_msg = NULL;
 	priv->waiting_rsp_clbk_hdl.dev_ctx = NULL;
+
+unlock:
+	mutex_unlock(&priv->se_if_cmd_lock);
 
 	return err;
 }
