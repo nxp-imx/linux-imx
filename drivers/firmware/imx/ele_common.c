@@ -31,17 +31,31 @@ int ele_msg_rcv(struct se_if_device_ctx *dev_ctx,
 		struct se_clbk_handle *se_clbk_hdl)
 {
 	struct se_if_priv *priv = dev_ctx->priv;
-	bool wait_timeout_enabled = true;
+	unsigned long deadline_jiffies = 0;
+	bool wait_timeout_enabled;
+	unsigned long remaining;
 	unsigned long flags;
-	unsigned int wait;
+	unsigned long now;
 	int err;
 
+	/*
+	 * Bound the wait for a response to a command sent by
+	 * ele_msg_send_rcv(), and only that wait. FW commands to the command
+	 * receiver arrive whenever FW needs storage, so that wait has no
+	 * limit. Select on the handle rather than on the caller: the command
+	 * receiver also sends commands of its own, and FW must answer those
+	 * in a finite time like any other. Take the deadline once, so that
+	 * it covers the whole call.
+	 */
+	wait_timeout_enabled = (se_clbk_hdl == &priv->waiting_rsp_clbk_hdl);
+	if (wait_timeout_enabled)
+		deadline_jiffies = jiffies + msecs_to_jiffies(se_rcv_msg_timeout);
+
 	do {
-		if (priv->cmd_receiver_clbk_hdl.dev_ctx == dev_ctx) {
+		if (!wait_timeout_enabled) {
 			/* For NVM-D that are slaves of SE-FW, are waiting indefinitly
 			 * to receive the command from SE-FW.
 			 */
-			wait_timeout_enabled = false;
 
 			/* If callback is executed before entrying to wait state,
 			 * it will immediately come out after entering the wait state,
@@ -50,11 +64,22 @@ int ele_msg_rcv(struct se_if_device_ctx *dev_ctx,
 			 */
 			err = wait_for_completion_interruptible(&se_clbk_hdl->done);
 		} else {
-			/* FW must send the message response to application in a finite
-			 * time.
+			/*
+			 * FW must send the message response to application in a
+			 * finite time. Wait only for what is left of the deadline,
+			 * so a wait that keeps returning early cannot extend the
+			 * total. Once the deadline has passed, take a response
+			 * that has already arrived, and otherwise report a
+			 * timeout.
 			 */
-			wait = msecs_to_jiffies(se_rcv_msg_timeout);
-			err = wait_for_completion_interruptible_timeout(&se_clbk_hdl->done, wait);
+			now = jiffies;
+			remaining = time_after_eq(now, deadline_jiffies) ?
+					0 : deadline_jiffies - now;
+			if (!remaining)
+				err = try_wait_for_completion(&se_clbk_hdl->done) ? 1 : 0;
+			else
+				err = wait_for_completion_interruptible_timeout(
+						&se_clbk_hdl->done, remaining);
 		}
 		if (err == -ERESTARTSYS) {
 			if (priv->waiting_rsp_clbk_hdl.dev_ctx) {
