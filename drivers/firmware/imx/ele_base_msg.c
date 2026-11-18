@@ -13,7 +13,6 @@
 
 #include "ele_base_msg.h"
 #include "ele_common.h"
-#include "se_msg_sqfl_ctrl.h"
 
 #define FW_DBG_DUMP_FIXED_STR		"\nELEX: "
 
@@ -652,7 +651,7 @@ int imx_se_read_fuse(void *se_if_data,
 }
 EXPORT_SYMBOL_GPL(imx_se_read_fuse);
 
-int ele_voltage_change_req(struct se_if_priv *priv, bool start, bool enforce_fl_ctrl)
+int ele_voltage_change_req(struct se_if_priv *priv, bool start)
 {
 	struct se_api_msg *tx_msg __free(kfree) = NULL;
 	struct se_api_msg *rx_msg __free(kfree) = NULL;
@@ -683,10 +682,6 @@ int ele_voltage_change_req(struct se_if_priv *priv, bool start, bool enforce_fl_
 				  true);
 	if (ret)
 		goto exit;
-
-	if (enforce_fl_ctrl)
-		se_continue_to_enforce_msg_seq_flow(&priv->se_msg_sq_ctl,
-						    tx_msg);
 
 	ret = ele_msg_send_rcv(priv->priv_dev_ctx,
 			       tx_msg,
@@ -727,20 +722,24 @@ int imx_se_voltage_change_req(void *se_if_data, void *regulator_soc_reg, int new
 	struct se_if_priv *priv = se_if_data;
 	int ret;
 
-	se_start_enforce_msg_seq_flow(&priv->se_msg_sq_ctl);
+	/*
+	 * FW must see the start and finish messages with nothing in
+	 * between, so reserve the interface for this task across both.
+	 */
+	se_reserve_msg_if(priv);
 
-	ret = ele_voltage_change_req(priv, true, true);
+	ret = ele_voltage_change_req(priv, true);
 	if (ret) {
-		se_halt_to_enforce_msg_seq_flow(&priv->se_msg_sq_ctl);
+		se_release_msg_if(priv);
 		return -EINVAL;
 	}
 
 	regulator_set_voltage_tol(soc_reg, new_uV, tol_uV);
-	ret = ele_voltage_change_req(priv, false, true);
+	ret = ele_voltage_change_req(priv, false);
 	if (ret)
 		ret = -EINVAL;
 
-	se_halt_to_enforce_msg_seq_flow(&priv->se_msg_sq_ctl);
+	se_release_msg_if(priv);
 
 	return ret;
 }

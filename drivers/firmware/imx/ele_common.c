@@ -10,7 +10,6 @@
 #include "ele_bbsm.h"
 #include "ele_common.h"
 #include "ele_fw_api.h"
-#include "se_msg_sqfl_ctrl.h"
 #include "v2x_base_msg.h"
 
 u32 se_add_msg_crc(u32 *msg, u32 msg_len)
@@ -224,19 +223,29 @@ int ele_msg_send_rcv(struct se_if_device_ctx *dev_ctx,
 		     void *rx_msg,
 		     int exp_rx_msg_sz)
 {
-	int err;
 	struct se_if_priv *priv = dev_ctx->priv;
-	bool do_unlock;
+	struct task_struct *msg_excl_owner;
+	int err;
 
-	do_unlock = se_qualify_msg_seq_flow(&priv->se_msg_sq_ctl, tx_msg);
+	/*
+	 * A flow that reserved the interface via se_reserve_msg_if() owns it
+	 * until it releases it. Reject a command from any other task rather
+	 * than blocking it here: the owner may be waiting on FW, and FW may
+	 * in turn be waiting on one of our other tasks, so blocking would
+	 * let the two wait on each other.
+	 */
+	msg_excl_owner = READ_ONCE(priv->msg_excl_flow.msg_excl_owner);
+	if (msg_excl_owner && msg_excl_owner != current) {
+		dev_dbg(priv->dev, "%s: SE interface reserved by another flow\n",
+			dev_ctx->devname);
+		return -EBUSY;
+	}
 
 	guard(mutex)(&priv->se_if_cmd_lock);
 
 	if (atomic_read(&priv->fw_busy)) {
 		dev_dbg(priv->dev, "%s: ELE became unresponsive while waiting for mutex\n",
 			dev_ctx->devname);
-		if (do_unlock)
-			se_halt_to_enforce_msg_seq_flow(&priv->se_msg_sq_ctl);
 		return -EBUSY;
 	}
 
@@ -285,9 +294,6 @@ int ele_msg_send_rcv(struct se_if_device_ctx *dev_ctx,
 exit:
 	priv->waiting_rsp_clbk_hdl.rx_msg = NULL;
 	priv->waiting_rsp_clbk_hdl.dev_ctx = NULL;
-
-	if (do_unlock)
-		se_halt_to_enforce_msg_seq_flow(&priv->se_msg_sq_ctl);
 
 	return err;
 }

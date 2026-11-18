@@ -702,6 +702,37 @@ static const struct attribute_group se_dev_attr_group = {
 };
 
 /**
+ * se_reserve_msg_if() - reserve the SE messaging interface for this task.
+ * @priv: SE interface private data.
+ *
+ * Used by a flow that sends several messages which FW must see together,
+ * such as the voltage change. While the reservation is held,
+ * ele_msg_send_rcv() accepts commands only from the owning task and
+ * returns -EBUSY to every other caller, instead of making it wait. A
+ * second such flow sleeps here until the current owner releases.
+ *
+ * May sleep. Every call must be paired with se_release_msg_if().
+ *
+ * Return: 0, the reservation is held once this returns.
+ */
+int se_reserve_msg_if(struct se_if_priv *priv)
+{
+	unsigned long flags;
+
+	mutex_lock(&priv->msg_excl_flow.msg_excl_flow_lock);
+	/*
+	 * The mutex makes this task the only reserver, so the owner is
+	 * either NULL or already current. Publish it under msg_excl_lock so
+	 * the lockless read in ele_msg_send_rcv() sees a whole pointer.
+	 */
+	spin_lock_irqsave(&priv->msg_excl_flow.msg_excl_lock, flags);
+	priv->msg_excl_flow.msg_excl_owner = current;
+	spin_unlock_irqrestore(&priv->msg_excl_flow.msg_excl_lock, flags);
+
+	return 0;
+}
+
+/**
  * se_get_rcv_msg_timeout() - response deadline for a command on this context.
  * @dev_ctx: device context the command is sent on.
  *
@@ -734,6 +765,18 @@ u32 se_get_rcv_msg_timeout(struct se_if_device_ctx *dev_ctx)
 
 	return timeout;
 }
+
+/* se_release_msg_if() - release a reservation from se_reserve_msg_if(). */
+void se_release_msg_if(struct se_if_priv *priv)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->msg_excl_flow.msg_excl_lock, flags);
+	priv->msg_excl_flow.msg_excl_owner = NULL;
+	spin_unlock_irqrestore(&priv->msg_excl_flow.msg_excl_lock, flags);
+	mutex_unlock(&priv->msg_excl_flow.msg_excl_flow_lock);
+}
+
 char *get_se_if_name(u8 se_if_id)
 {
 	switch (se_if_id) {
@@ -2733,7 +2776,9 @@ static int se_if_probe(struct platform_device *pdev)
 	}
 	mutex_init(&priv->se_if_cmd_lock);
 	spin_lock_init(&priv->clbk_rx_lock);
-	mutex_init(&priv->se_msg_sq_ctl.se_msg_sq_lk);
+	mutex_init(&priv->msg_excl_flow.msg_excl_flow_lock);
+	spin_lock_init(&priv->msg_excl_flow.msg_excl_lock);
+	priv->msg_excl_flow.msg_excl_owner = NULL;
 
 	/*
 	 * Initialise the mu_mem exclusive-access mutex and clear the owner
