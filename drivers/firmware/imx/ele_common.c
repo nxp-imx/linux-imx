@@ -33,6 +33,7 @@ int ele_msg_rcv(struct se_if_device_ctx *dev_ctx,
 	struct se_if_priv *priv = dev_ctx->priv;
 	unsigned long deadline_jiffies = 0;
 	bool wait_timeout_enabled;
+	bool wait_killable = false;
 	unsigned long remaining;
 	unsigned long flags;
 	unsigned long now;
@@ -77,14 +78,48 @@ int ele_msg_rcv(struct se_if_device_ctx *dev_ctx,
 					0 : deadline_jiffies - now;
 			if (!remaining)
 				err = try_wait_for_completion(&se_clbk_hdl->done) ? 1 : 0;
+			else if (wait_killable)
+				err = wait_for_completion_killable_timeout(
+						&se_clbk_hdl->done, remaining);
 			else
 				err = wait_for_completion_interruptible_timeout(
 						&se_clbk_hdl->done, remaining);
 		}
 		if (err == -ERESTARTSYS) {
-			if (priv->waiting_rsp_clbk_hdl.dev_ctx) {
-				priv->waiting_rsp_clbk_hdl.signal_rcvd = true;
+			/*
+			 * First, non-fatal signal while waiting for a response:
+			 * note it and keep waiting, now only killably. The
+			 * command is already in flight, so it can neither be
+			 * abandoned nor re-sent, and ele_msg_send_rcv() reports
+			 * the interruption once the response has been collected.
+			 * Waiting killably rather than uninterruptibly is what
+			 * keeps a fatal signal able to end the wait.
+			 */
+			if (wait_timeout_enabled && !wait_killable) {
+				se_clbk_hdl->signal_rcvd = true;
+				wait_killable = true;
 				continue;
+			}
+
+			/*
+			 * Command-receiver wait, or a fatal signal on the
+			 * killable wait above. The task is going away, but FW
+			 * may still write into the response buffer, which the
+			 * caller is about to free. Under clbk_rx_lock, drop
+			 * rx_msg and arm the circuit breaker so a late callback
+			 * cannot write to freed memory. If a response was
+			 * already delivered, report its size instead.
+			 */
+			if (wait_timeout_enabled) {
+				spin_lock_irqsave(&priv->clbk_rx_lock, flags);
+				if (se_clbk_hdl->rx_delivered) {
+					err = se_clbk_hdl->rx_msg_sz;
+					spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
+					break;
+				}
+				se_clbk_hdl->rx_msg = NULL;
+				atomic_set(&priv->fw_busy, 1);
+				spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
 			}
 			err = -EINTR;
 			break;
