@@ -307,8 +307,7 @@ static int aes_crypt(struct skcipher_request *req, u8 ta_cmd_id)
 	tc_prv_ctx = tc_prv;
 
 	do {
-		if (pend_in_len > TEE_CRYPT_INIT_MAX_BUF_SZ)
-			in_len = TEE_CRYPT_INIT_MAX_BUF_SZ;
+		in_len = min_t(u32, pend_in_len, TEE_CRYPT_INIT_MAX_BUF_SZ);
 
 		out_len = in_len;
 
