@@ -73,12 +73,26 @@ int ele_msg_rcv(struct se_if_device_ctx *dev_ctx,
 				 * return and the caller frees the buffer.
 				 */
 				spin_lock_irqsave(&priv->clbk_rx_lock, flags);
+				/*
+				 * rx_delivered is only set by se_if_rx_callback()
+				 * after a real response has been copied in full,
+				 * under this same lock, before the completion was
+				 * signalled. So the response raced the deadline
+				 * and is already in the caller's buffer: report
+				 * it rather than discarding a valid exchange.
+				 * rx_msg is left in place for the dump below, as
+				 * on the normal success path.
+				 */
+				if (se_clbk_hdl->rx_delivered) {
+					err = se_clbk_hdl->rx_msg_sz;
+					spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
+					break;
+				}
 				se_clbk_hdl->rx_msg = NULL;
 				/*
 				 * Open circuit breaker: reject future commands until ELE responds.
 				 */
-				if (!completion_done(&se_clbk_hdl->done))
-					atomic_set(&priv->fw_busy, 1);
+				atomic_set(&priv->fw_busy, 1);
 				spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
 				/*
 				 * Increment timeout counter for telemetry.
@@ -169,6 +183,12 @@ int ele_msg_send_rcv(struct se_if_device_ctx *dev_ctx,
 	ktime_get_raw_ts64(&dev_ctx->time_frame.t_start);
 
 	reinit_completion(&priv->waiting_rsp_clbk_hdl.done);
+	/*
+	 * Arm a fresh transaction. Clear rx_delivered before rx_msg is
+	 * published, so a stale value from the previous response cannot be
+	 * mistaken for this one.
+	 */
+	priv->waiting_rsp_clbk_hdl.rx_delivered = false;
 
 	priv->waiting_rsp_clbk_hdl.dev_ctx = dev_ctx;
 	priv->waiting_rsp_clbk_hdl.rx_msg_sz = exp_rx_msg_sz;
@@ -350,6 +370,7 @@ void se_if_rx_callback(struct mbox_client *mbox_cl, void *msg)
 			se_clbk_hdl->rx_msg_sz = min(rx_msg_sz, se_clbk_hdl->rx_msg_sz);
 		}
 		memcpy(se_clbk_hdl->rx_msg, msg, se_clbk_hdl->rx_msg_sz);
+		se_clbk_hdl->rx_delivered = true;
 		complete(&se_clbk_hdl->done);
 		spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
 

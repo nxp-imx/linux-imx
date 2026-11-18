@@ -36,6 +36,13 @@
 struct se_clbk_handle {
 	struct completion done;
 	bool signal_rcvd;
+	/*
+	 * Set under clbk_rx_lock once a real response has been copied into
+	 * rx_msg, and cleared when a new transaction is armed. Lets
+	 * ele_msg_rcv() tell a genuine response apart from a wakeup that
+	 * delivered no data.
+	 */
+	bool rx_delivered;
 	struct se_if_device_ctx *dev_ctx;
 	u32 rx_msg_sz;
 	/* Assignment of the rx_msg buffer to held till the
