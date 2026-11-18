@@ -236,8 +236,10 @@ void se_if_rx_callback(struct mbox_client *mbox_cl, void *msg)
 {
 	struct se_clbk_handle *se_clbk_hdl;
 	struct device *dev = mbox_cl->dev;
+	bool cmd_truncated = false;
 	struct se_msg_hdr *header;
 	struct se_if_priv *priv;
+	char devname_snap[32];
 	unsigned long flags;
 	u32 rx_msg_sz;
 
@@ -293,23 +295,29 @@ void se_if_rx_callback(struct mbox_client *mbox_cl, void *msg)
 			se_clbk_hdl->dev_ctx->devname,
 			*(u32 *) header);
 
-		/* Pre-allocated buffer of MAX_NVM_MSG_LEN
-		 * as the NVM command are initiated by FW.
-		 * Size is revealed as part of this call function.
+		/*
+		 * The receiver buffer is pre-allocated at MAX_NVM_MSG_LEN by
+		 * SE_IOCTL_ENABLE_CMD_RCV, because NVM commands are initiated
+		 * by FW and their size is only known here. The header size
+		 * field can describe up to 1020 bytes, so clamp the copy to
+		 * the buffer. Snapshot devname under the lock so the error can
+		 * be reported after it is dropped.
 		 */
 		if (rx_msg_sz > MAX_NVM_MSG_LEN) {
-			dev_err(dev,
-				"%s: CMD-RCVER NVM: hdr(0x%x) with different sz(%d != %d).\n",
-				se_clbk_hdl->dev_ctx->devname,
-				*(u32 *) header,
-				rx_msg_sz, se_clbk_hdl->rx_msg_sz);
-
-			se_clbk_hdl->rx_msg_sz = MAX_NVM_MSG_LEN;
+			cmd_truncated = true;
+			strscpy(devname_snap, se_clbk_hdl->dev_ctx->devname,
+				sizeof(devname_snap));
 		}
-		se_clbk_hdl->rx_msg_sz = rx_msg_sz;
+		se_clbk_hdl->rx_msg_sz = min(rx_msg_sz, MAX_NVM_MSG_LEN);
 		memcpy(se_clbk_hdl->rx_msg, msg, se_clbk_hdl->rx_msg_sz);
 		complete(&se_clbk_hdl->done);
 		spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
+
+		if (cmd_truncated)
+			dev_err(dev,
+				"%s: CMD-RCVER NVM: hdr(0x%x) sz %u exceeds buffer sz %d, truncated.\n",
+				devname_snap, *(u32 *)header,
+				rx_msg_sz, MAX_NVM_MSG_LEN);
 	} else if (header->tag == priv->if_defs->rsp_tag) {
 		/* Size mismatch expected. */
 		bool sz_mismatch = exception_for_size(priv, header);
