@@ -3554,23 +3554,77 @@ static int se_suspend(struct device *dev)
 	struct se_if_node_info *info;
 	int ret = 0;
 
+	info = container_of(priv->if_defs, typeof(*info), if_defs);
+
+	/*
+	 * Unregister the hwrng before taking the reservation below, not after.
+	 * hwrng_unregister() waits uninterruptibly for the hwrng fill kthread
+	 * to drop its reference to the device, and that kthread is not
+	 * freezable, so it can be inside ele_get_random() at this point. With
+	 * the reservation already held, that command would wait for the
+	 * reservation to be released, which only happens in se_resume(), which
+	 * this task would never reach: suspend would hang. Unregistering first
+	 * lets any command already in flight finish, and once this returns the
+	 * in-kernel random path can no longer send anything.
+	 */
+	if (info->init_trng)
+		ele_trng_exit(priv);
+
+	/*
+	 * Reserve the messaging interface for the rest of the transition. The
+	 * messages sent from here (the V2X suspend request and the IMEM save)
+	 * and the ones sent from se_resume() (the V2X resume and the IMEM
+	 * restore) take the enclave down and bring it back up, so firmware
+	 * must see them with no other command in between, and nothing may be
+	 * sent at all while the enclave is down. With the reservation held, a
+	 * command from any other flow waits killably in ele_msg_send_rcv()
+	 * instead of reaching firmware, while this task's own messages still
+	 * go through.
+	 *
+	 * The reservation is released in se_resume(). The PM core runs both
+	 * callbacks of a device in the same thread unless asynchronous suspend
+	 * is enabled for it, which this driver does not do, so the two always
+	 * pair up on the same task.
+	 */
+	ret = se_reserve_msg_if(priv);
+	if (ret)
+		return ret;
+
 	if (priv->if_defs->se_if_type == SE_TYPE_ID_V2X_DBG) {
 		ret = v2x_suspend(priv);
 		if (ret) {
 			dev_err(dev, "Failure V2X-FW suspend[0x%x].", ret);
-			return ret;
+			goto release;
 		}
 	}
-
-	info = container_of(priv->if_defs, typeof(*info), if_defs);
-
-	if (info->init_trng)
-		ele_trng_exit(priv);
 
 	load_fw = get_load_fw_instance(priv);
 
 	if (load_fw && load_fw->imem_mgmt)
 		ret = se_save_imem_state(priv, &load_fw->imem);
+
+	if (ret)
+		goto release;
+
+	return 0;
+
+release:
+	/*
+	 * The PM core does not call the resume callback of a device whose
+	 * suspend failed, so a failing suspend has to undo its own work. The
+	 * transition is aborted and the enclave stays up, so release the
+	 * reservation to let other flows through and put the hwrng back, in
+	 * that order, for the same reason se_resume() uses it. Without this
+	 * the in-kernel random source would stay gone until the next reboot.
+	 */
+	se_release_msg_if(priv);
+
+	if (info->init_trng) {
+		int trng_ret = info->init_trng(priv);
+
+		if (trng_ret)
+			dev_err(dev, "Failed[0x%x] to re-init trng.\n", trng_ret);
+	}
 
 	return ret;
 }
@@ -3587,18 +3641,27 @@ static int se_resume(struct device *dev)
 			dev_err(dev, "Failure V2X-FW resume[0x%x].", ret);
 	}
 
+	load_fw = get_load_fw_instance(priv);
+
+	if (load_fw && load_fw->imem_mgmt)
+		se_restore_imem_state(priv, &load_fw->imem);
+
+	/* The enclave is back up, so release the reservation taken in se_suspend(). */
+	se_release_msg_if(priv);
+
 	info = container_of(priv->if_defs, typeof(*info), if_defs);
 
+	/*
+	 * Register the hwrng only once the reservation is released and the
+	 * enclave is fully back, because registering can start the fill
+	 * kthread, whose first read would otherwise wait for the reservation
+	 * or reach a firmware whose IMEM has not been restored yet.
+	 */
 	if (info->init_trng) {
 		ret = info->init_trng(priv);
 		if (ret)
 			dev_err(dev, "Failed[0x%x] to init trng.\n", ret);
 	}
-
-	load_fw = get_load_fw_instance(priv);
-
-	if (load_fw && load_fw->imem_mgmt)
-		se_restore_imem_state(priv, &load_fw->imem);
 
 	return ret;
 }
