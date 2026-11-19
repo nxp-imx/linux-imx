@@ -2432,6 +2432,21 @@ static int se_if_fops_close(struct inode *nd, struct file *fp)
 	if (mutex_lock_interruptible(&dev_ctx->fops_lock))
 		return -EBUSY;
 
+	/*
+	 * A session handle is still set here only if userspace never sent the
+	 * close-session command, or if its last attempt failed: the handle is
+	 * cleared in manage_sess_hdl() when a close succeeds. Either way this
+	 * is the only remaining chance to give the slot back to firmware, and
+	 * nothing else reclaims it, so make the exchange rather than skip it.
+	 *
+	 * Waiting is correct even though this runs in the close path. An
+	 * interface that is momentarily busy is a condition to wait on, not an
+	 * error to report, which is how a reservation by another flow is
+	 * already treated in ele_msg_send_rcv(). The command is sent on the
+	 * driver's internal context, so the wait is bounded by that context's
+	 * short deadline per command queued ahead of it, not by the long
+	 * user-space one, and acquiring the lock is killable.
+	 */
 	if (dev_ctx->sess_hdl && se_close_session(priv, dev_ctx->sess_hdl))
 		dev_err(priv->dev, "failed to close session.\n");
 
