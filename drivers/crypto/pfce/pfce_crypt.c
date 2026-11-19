@@ -268,6 +268,12 @@ struct pfce_sw_req {
  * @slot_busy: times the producer found its slot still in use
  * @no_key_slot: transforms that found every engine key slot taken
  * @fallback: requests served in software, counted per pfce_fb_reason
+ * @direct: requests whose payload the engine was pointed at directly
+ * @bounce_frag: requests copied through the bounce buffers because the
+ *	source or destination mapped to more than one DMA segment
+ * @bounce_addr: requests copied through the bounce buffers because a single
+ *	segment lies beyond the engine's 4 GB reach
+ * @bounce_bytes: payload bytes copied into the bounce buffers
  * @push_rt: successful round-trips per bucket, bucketed by pfce_lat_bucket()
  * @exit_wait_irq: consumer exits that left a flagged request in flight
  * @exit_blocked: consumer exits with a request ready in the ring that is
@@ -315,9 +321,15 @@ struct pfce_sw_req {
  * is not silent. @stall_warned is what makes it one-shot, and is cleared
  * when the counters are reset so a later run can report again.
  *
- * Everything except @enospc and @slot_busy is only ever touched by the
- * consumer, which is single-threaded, so those need no locking. The two
- * producer-side counters are incremented from any CPU.
+ * @direct, @bounce_frag and @bounce_addr together count every request that
+ * pfce_map_request() mapped successfully, so their ratio says how much of the
+ * traffic pays for a CPU copy in and, for a cipher, another one out. A request
+ * whose dma_map_sg() fails is not counted. A payload that spans pages, such
+ * as tcrypt above 4 KB, shows up as @bounce_frag.
+ *
+ * Everything except @enospc, @slot_busy and the mapping counters is only ever
+ * touched by the consumer, which is single-threaded, so those need no
+ * locking. The producer-side counters are incremented from any CPU.
  */
 struct pfce_stats {
 	u64 push_depth[PFCE_BATCH_SIZE + 1];
@@ -334,6 +346,10 @@ struct pfce_stats {
 	atomic64_t slot_busy;
 	atomic64_t no_key_slot;
 	atomic64_t fallback[PFCE_FB_REASONS];
+	atomic64_t direct;
+	atomic64_t bounce_frag;
+	atomic64_t bounce_addr;
+	atomic64_t bounce_bytes;
 };
 
 /**
@@ -1100,8 +1116,16 @@ static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 		sr->src_dma = sg_dma_address(src);
 		sr->dst_dma = sg_dma_address(dst);
 
+		atomic64_inc(&pfce->stats.direct);
+
 		return 0;
 	}
+
+	if (src_nents > 1 || dst_nents > 1)
+		atomic64_inc(&pfce->stats.bounce_frag);
+	else
+		atomic64_inc(&pfce->stats.bounce_addr);
+	atomic64_add(len, &pfce->stats.bounce_bytes);
 
 	/*
 	 * Either fragmented or out of the engine's reach, so the mappings are of
@@ -2686,6 +2710,27 @@ static void pfce_ahash_alg_init(struct pfce_skcipher_alg *t_alg)
 }
 
 /*
+ * Report which path the mapped requests took. Anything other than "direct"
+ * was copied by the CPU on the way in and, for a cipher, again on the way out.
+ */
+static void pfce_stats_show_paths(struct seq_file *sf, struct pfce_dev *pfce)
+{
+	u64 direct = atomic64_read(&pfce->stats.direct);
+	u64 frag = atomic64_read(&pfce->stats.bounce_frag);
+	u64 addr = atomic64_read(&pfce->stats.bounce_addr);
+	u64 bytes = atomic64_read(&pfce->stats.bounce_bytes);
+	u64 mapped = direct + frag + addr;
+
+	seq_printf(sf, "direct\t\t%llu\t%llu%%\n", direct,
+		   mapped ? direct * 100 / mapped : 0);
+	seq_printf(sf, "bounce\t\t%llu\t%llu%%\n", frag + addr,
+		   mapped ? (frag + addr) * 100 / mapped : 0);
+	seq_printf(sf, "  frag\t\t%llu\n", frag);
+	seq_printf(sf, "  addr\t\t%llu\n", addr);
+	seq_printf(sf, "bounce_bytes\t%llu\n", bytes);
+}
+
+/*
  * Report how well the engine is being kept loaded. The depth distribution is
  * the useful part: a push is a synchronous round-trip, so the average number of
  * requests per push is what bounds throughput.
@@ -2769,6 +2814,8 @@ static int pfce_stats_show(struct seq_file *sf, void *data)
 		fallback += atomic64_read(&pfce->stats.fallback[i]);
 
 	seq_printf(sf, "fallback\t%llu\n", fallback);
+
+	pfce_stats_show_paths(sf, pfce);
 
 	/*
 	 * Broken down because the total says only how much the engine never
@@ -2864,6 +2911,10 @@ static ssize_t pfce_stats_write(struct file *file, const char __user *buf,
 	atomic64_set(&pfce->stats.enospc, 0);
 	atomic64_set(&pfce->stats.slot_busy, 0);
 	atomic64_set(&pfce->stats.no_key_slot, 0);
+	atomic64_set(&pfce->stats.direct, 0);
+	atomic64_set(&pfce->stats.bounce_frag, 0);
+	atomic64_set(&pfce->stats.bounce_addr, 0);
+	atomic64_set(&pfce->stats.bounce_bytes, 0);
 
 	for (i = 0; i < PFCE_FB_REASONS; i++)
 		atomic64_set(&pfce->stats.fallback[i], 0);
