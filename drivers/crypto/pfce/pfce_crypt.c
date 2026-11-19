@@ -181,8 +181,8 @@ enum pfce_sr_state {
  * @inplace: true when the request encrypts in place, so one mapping covers
  *	     both directions and only one unmap is owed
  * @bounced: true when the payload was copied through the bounce buffers
- * @bounce_src: contiguous input buffer used when bouncing
- * @bounce_dst: contiguous output buffer used when bouncing
+ * @bounce_src: contiguous input buffer used when bouncing, CPU-cached
+ * @bounce_dst: contiguous output buffer used when bouncing, CPU-cached
  * @bounce_src_dma: DMA address of @bounce_src
  * @bounce_dst_dma: DMA address of @bounce_dst
  * @aad: staging buffer holding the associated data of a GCM request
@@ -1139,9 +1139,18 @@ static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 		dma_unmap_sg(pfce->dev, src, src_nents, DMA_TO_DEVICE);
 	}
 
+	/*
+	 * The bounce buffers are cached, so ownership has to move explicitly:
+	 * the input is cleaned out to memory for the engine to read, and the
+	 * output is handed over before the engine writes it, so no cache line
+	 * the CPU holds for it can be written back over the result.
+	 */
 	scatterwalk_map_and_copy(sr->bounce_src, src, 0, len, 0);
 	dma_sync_single_for_device(pfce->dev, sr->bounce_src_dma,
 				   len, DMA_TO_DEVICE);
+	if (!pfce_is_ahash(sr->chain_mode))
+		dma_sync_single_for_device(pfce->dev, sr->bounce_dst_dma,
+					   len, DMA_FROM_DEVICE);
 
 	sr->src_dma = sr->bounce_src_dma;
 	sr->dst_dma = sr->bounce_dst_dma;
@@ -2942,6 +2951,29 @@ static void pfce_debugfs_init(struct pfce_dev *pfce)
 }
 
 /*
+ * Release the bounce buffers. There is no managed variant of a non-coherent
+ * allocation, so this runs as a devres action instead.
+ */
+static void pfce_free_bounce(void *data)
+{
+	struct pfce_dev *pfce = data;
+	u32 i;
+
+	for (i = 0; i < PFCE_SW_FIFO_DEPTH; i++) {
+		struct pfce_sw_req *sr = &pfce->sw_ring.slot[i];
+
+		if (sr->bounce_src)
+			dma_free_noncoherent(pfce->dev, PFCE_MAX_BUFFER_SIZE,
+					     sr->bounce_src, sr->bounce_src_dma,
+					     DMA_TO_DEVICE);
+		if (sr->bounce_dst)
+			dma_free_noncoherent(pfce->dev, PFCE_MAX_BUFFER_SIZE,
+					     sr->bounce_dst, sr->bounce_dst_dma,
+					     DMA_FROM_DEVICE);
+	}
+}
+
+/*
  * Allocate the ring and give every slot its own status buffer, so a slot can be
  * reused as soon as its request is finished.
  */
@@ -2950,12 +2982,22 @@ static int pfce_alloc_sw_ring(struct pfce_dev *pfce)
 	struct pfce_status_buf *status_buf;
 	dma_addr_t status_buf_dma;
 	u32 i;
+	int ret;
 
 	pfce->sw_ring.slot = devm_kcalloc(pfce->dev, PFCE_SW_FIFO_DEPTH,
 					  sizeof(*pfce->sw_ring.slot),
 					  GFP_KERNEL);
 	if (!pfce->sw_ring.slot)
 		return -ENOMEM;
+
+	/*
+	 * Registered before anything is allocated, so a failure part way
+	 * through the loop below releases whatever it already got. Released
+	 * before the slot array itself, which was allocated first.
+	 */
+	ret = devm_add_action_or_reset(pfce->dev, pfce_free_bounce, pfce);
+	if (ret)
+		return ret;
 
 	/*
 	 * One coherent allocation carved up across the slots: the buffers are
@@ -2978,18 +3020,31 @@ static int pfce_alloc_sw_ring(struct pfce_dev *pfce)
 		 * Bounce buffers are mapped once and kept for the lifetime of
 		 * the device: a request that needs one is already paying for a
 		 * copy, so it should not also pay to set up a mapping.
+		 *
+		 * Allocated non-coherent, i.e. CPU-cached. The device is not
+		 * cache-coherent, so a coherent allocation would be mapped
+		 * uncached and every copy through it, the copy of the result
+		 * back to the caller in pfce_release_slot() above all, would
+		 * run at uncached speed. That copy is what bounds throughput
+		 * once a payload spans pages. The cost is explicit syncs:
+		 *  - pfce_map_request(): for_device on @bounce_src
+		 *    (DMA_TO_DEVICE) and on @bounce_dst (DMA_FROM_DEVICE)
+		 *  - pfce_release_slot(): for_cpu on @bounce_dst
+		 *    (DMA_FROM_DEVICE)
 		 */
-		sr->bounce_src = dmam_alloc_coherent(pfce->dev,
-						     PFCE_MAX_BUFFER_SIZE,
-						     &sr->bounce_src_dma,
-						     GFP_KERNEL);
+		sr->bounce_src = dma_alloc_noncoherent(pfce->dev,
+						       PFCE_MAX_BUFFER_SIZE,
+						       &sr->bounce_src_dma,
+						       DMA_TO_DEVICE,
+						       GFP_KERNEL);
 		if (!sr->bounce_src)
 			return -ENOMEM;
 
-		sr->bounce_dst = dmam_alloc_coherent(pfce->dev,
-						     PFCE_MAX_BUFFER_SIZE,
-						     &sr->bounce_dst_dma,
-						     GFP_KERNEL);
+		sr->bounce_dst = dma_alloc_noncoherent(pfce->dev,
+						       PFCE_MAX_BUFFER_SIZE,
+						       &sr->bounce_dst_dma,
+						       DMA_FROM_DEVICE,
+						       GFP_KERNEL);
 		if (!sr->bounce_dst)
 			return -ENOMEM;
 
