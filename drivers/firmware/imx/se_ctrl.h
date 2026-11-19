@@ -6,8 +6,11 @@
 #ifndef SE_MU_H
 #define SE_MU_H
 
+#include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/semaphore.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <linux/mailbox_client.h>
 #include <uapi/linux/se_ioctl.h>
 
@@ -48,6 +51,15 @@ struct se_clbk_handle {
 	 * received content as part callback function, is copied.
 	 */
 	struct se_api_msg *rx_msg;
+};
+
+/*
+ * A firmware session whose owner was released where it could not wait for
+ * the interface, queued to be closed by se_deferred_close_work().
+ */
+struct se_deferred_close {
+	struct list_head link;
+	u32 sess_hdl;
 };
 
 struct se_imem_buf {
@@ -188,6 +200,19 @@ struct se_if_priv {
 		wait_queue_head_t msg_excl_wq;
 	} msg_excl_flow;
 
+	/*
+	 * Sessions left open by a released context that could not close them
+	 * itself, see se_if_fops_close(). work sends the closes.
+	 */
+	struct {
+		/* Protects the fields below; taken from interrupt context. */
+		spinlock_t lock;
+		struct list_head list;
+		struct work_struct work;
+		/* Set once at teardown: no close is queued or sent after it. */
+		bool dying;
+	} deferred_close;
+
 	struct mbox_client se_mb_cl;
 	struct mbox_chan *tx_chan, *rx_chan;
 
@@ -229,5 +254,6 @@ int get_shared_mem_slot(struct se_if_device_ctx *dev_ctx, u32 flags,
 void se_dev_ctx_shared_mem_cleanup(struct se_if_device_ctx *dev_ctx);
 int se_reserve_msg_if(struct se_if_priv *priv);
 void se_release_msg_if(struct se_if_priv *priv);
+void se_kick_deferred_close(struct se_if_priv *priv);
 u32 se_get_rcv_msg_timeout(struct se_if_device_ctx *dev_ctx);
 #endif

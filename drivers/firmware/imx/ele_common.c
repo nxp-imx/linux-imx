@@ -512,6 +512,8 @@ void se_if_rx_callback(struct mbox_client *mbox_cl, void *msg)
 			 * are disabled for no benefit.
 			 */
 			wake_up_all(&priv->fw_busy_wq);
+			/* Retry session closes deferred while it was busy. */
+			se_kick_deferred_close(priv);
 
 			atomic_inc(&priv->recovery_count);
 			dev_info(dev, "ELE responded (late), "

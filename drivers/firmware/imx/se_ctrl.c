@@ -684,6 +684,7 @@ static ssize_t circuit_breaker_reset_store(struct device *dev,
 	atomic_set(&priv->fw_busy, 0);
 	/* Let commands that were waiting for the breaker to close proceed. */
 	wake_up_all(&priv->fw_busy_wq);
+	se_kick_deferred_close(priv);
 	dev_info(dev, "Circuit breaker manually reset\n");
 
 	return count;
@@ -1731,11 +1732,15 @@ static int init_device_context(struct se_if_priv *priv, int ch_id,
 	return ret;
 }
 
+static void se_forget_deferred_close(struct se_if_priv *priv, u32 sess_hdl);
+
 static void manage_sess_hdl(struct se_if_device_ctx *dev_ctx, struct se_api_msg *rx_msg)
 {
 	if (rx_msg->header.command == SE_OPEN_SESS_REQ &&
-	    rx_msg->data[0] == dev_ctx->priv->if_defs->success_tag)
+	    rx_msg->data[0] == dev_ctx->priv->if_defs->success_tag) {
 		dev_ctx->sess_hdl = rx_msg->data[1];
+		se_forget_deferred_close(dev_ctx->priv, dev_ctx->sess_hdl);
+	}
 
 	if (rx_msg->header.command == SE_CLOSE_SESS_REQ &&
 	    rx_msg->data[0] == dev_ctx->priv->if_defs->success_tag)
@@ -2427,6 +2432,182 @@ exit:
 	return err;
 }
 
+/*
+ * se_kick_deferred_close() - schedule the closing of deferred sessions.
+ * @priv: SE interface private data.
+ *
+ * Called whenever the interface may have become usable again: when a late
+ * firmware response closes the circuit breaker, and when the breaker is
+ * reset by hand. Safe from interrupt context.
+ *
+ * The work is queued under the lock that publishes dying, so a kick cannot
+ * outlive se_flush_deferred_close() and touch a freed priv.
+ */
+void se_kick_deferred_close(struct se_if_priv *priv)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->deferred_close.lock, flags);
+	if (!priv->deferred_close.dying &&
+	    !list_empty(&priv->deferred_close.list))
+		queue_work(system_long_wq, &priv->deferred_close.work);
+	spin_unlock_irqrestore(&priv->deferred_close.lock, flags);
+}
+
+/*
+ * se_deferred_close_work() - close the sessions queued by se_if_fops_close().
+ * @work: the deferred_close work item.
+ *
+ * Each close is an ordinary ele_msg_send_rcv() exchange on the internal
+ * context, so this waits for the interface like any other in-kernel user:
+ * behind a holder that is stuck on firmware it waits, but no user task is
+ * waiting for it. It runs on system_long_wq because that wait can be long.
+ *
+ * A close that fails because the interface is unusable is put back and
+ * retried on the next kick; any other failure is final, since firmware has
+ * then answered for that handle.
+ */
+static void se_deferred_close_work(struct work_struct *work)
+{
+	struct se_if_priv *priv = container_of(work, struct se_if_priv,
+					       deferred_close.work);
+	struct se_deferred_close *dc;
+	unsigned long flags;
+	int ret;
+
+	for (;;) {
+		spin_lock_irqsave(&priv->deferred_close.lock, flags);
+		/*
+		 * Stop at teardown. se_flush_deferred_close() waits for this
+		 * work, so draining the queue there would hold up the unbind
+		 * for one firmware timeout per session still queued.
+		 */
+		if (priv->deferred_close.dying) {
+			spin_unlock_irqrestore(&priv->deferred_close.lock, flags);
+			return;
+		}
+		dc = list_first_entry_or_null(&priv->deferred_close.list,
+					      struct se_deferred_close, link);
+		if (dc)
+			list_del(&dc->link);
+		spin_unlock_irqrestore(&priv->deferred_close.lock, flags);
+
+		if (!dc)
+			return;
+
+		ret = se_close_session(priv, dc->sess_hdl);
+		if (ret == -EBUSY || ret == -ETIMEDOUT) {
+			/* Interface still unusable: keep it for the next kick. */
+			spin_lock_irqsave(&priv->deferred_close.lock, flags);
+			list_add(&dc->link, &priv->deferred_close.list);
+			spin_unlock_irqrestore(&priv->deferred_close.lock, flags);
+			return;
+		}
+
+		if (ret)
+			dev_err(priv->dev, "failed[%d] to close deferred session 0x%x.\n",
+				ret, dc->sess_hdl);
+		else
+			dev_dbg(priv->dev, "closed deferred session 0x%x.\n",
+				dc->sess_hdl);
+		kfree(dc);
+	}
+}
+
+/*
+ * se_forget_deferred_close() - drop a queued close for a reissued handle.
+ * @priv: SE interface private data.
+ * @sess_hdl: handle firmware has just returned for a new session.
+ *
+ * Firmware handing out a handle again means it no longer considers it in
+ * use, and sending the queued close now would end the new owner's session.
+ */
+static void se_forget_deferred_close(struct se_if_priv *priv, u32 sess_hdl)
+{
+	struct se_deferred_close *dc, *tmp;
+	unsigned long flags;
+	LIST_HEAD(stale);
+
+	spin_lock_irqsave(&priv->deferred_close.lock, flags);
+	list_for_each_entry_safe(dc, tmp, &priv->deferred_close.list, link)
+		if (dc->sess_hdl == sess_hdl)
+			list_move(&dc->link, &stale);
+	spin_unlock_irqrestore(&priv->deferred_close.lock, flags);
+
+	list_for_each_entry_safe(dc, tmp, &stale, link)
+		kfree(dc);
+}
+
+/*
+ * se_flush_deferred_close() - discard all queued closes, at teardown.
+ * @priv: SE interface private data.
+ *
+ * misc_deregister() does not wait for open file descriptors, so a release
+ * can still run once this has returned, when the device is unbound rather
+ * than the module removed. dying is published before the work is cancelled
+ * so that neither a release nor a kick can queue the work afterwards and
+ * leave it running against a freed priv.
+ */
+static void se_flush_deferred_close(struct se_if_priv *priv)
+{
+	struct se_deferred_close *dc, *tmp;
+	unsigned long flags;
+	LIST_HEAD(all);
+
+	spin_lock_irqsave(&priv->deferred_close.lock, flags);
+	priv->deferred_close.dying = true;
+	spin_unlock_irqrestore(&priv->deferred_close.lock, flags);
+
+	cancel_work_sync(&priv->deferred_close.work);
+
+	spin_lock_irqsave(&priv->deferred_close.lock, flags);
+	list_splice_init(&priv->deferred_close.list, &all);
+	spin_unlock_irqrestore(&priv->deferred_close.lock, flags);
+
+	list_for_each_entry_safe(dc, tmp, &all, link) {
+		dev_warn(priv->dev, "dropping deferred close of session 0x%x.\n",
+			 dc->sess_hdl);
+		kfree(dc);
+	}
+}
+
+/*
+ * se_defer_close_session() - queue a session for se_deferred_close_work().
+ * @priv: SE interface private data.
+ * @sess_hdl: session handle to close.
+ *
+ * Return: 0 if queued, -ENODEV if the interface is being torn down,
+ * -ENOMEM on allocation failure.
+ */
+static int se_defer_close_session(struct se_if_priv *priv, u32 sess_hdl)
+{
+	struct se_deferred_close *dc;
+	unsigned long flags;
+
+	dc = kzalloc(sizeof(*dc), GFP_KERNEL);
+	if (!dc)
+		return -ENOMEM;
+
+	dc->sess_hdl = sess_hdl;
+
+	spin_lock_irqsave(&priv->deferred_close.lock, flags);
+	if (priv->deferred_close.dying) {
+		spin_unlock_irqrestore(&priv->deferred_close.lock, flags);
+		kfree(dc);
+		return -ENODEV;
+	}
+	list_add_tail(&dc->link, &priv->deferred_close.list);
+	/*
+	 * Queued under the lock, with the list, so that a flush that has
+	 * published dying is the last word: a queue_work() after the lock
+	 * was dropped could run the work against a freed priv.
+	 */
+	queue_work(system_long_wq, &priv->deferred_close.work);
+	spin_unlock_irqrestore(&priv->deferred_close.lock, flags);
+
+	return 0;
+}
+
 /* Close a character device. */
 static int se_if_fops_close(struct inode *nd, struct file *fp)
 {
@@ -2446,13 +2627,59 @@ static int se_if_fops_close(struct inode *nd, struct file *fp)
 	 * Waiting is correct even though this runs in the close path. An
 	 * interface that is momentarily busy is a condition to wait on, not an
 	 * error to report, which is how a reservation by another flow is
-	 * already treated in ele_msg_send_rcv(). The command is sent on the
-	 * driver's internal context, so the wait is bounded by that context's
-	 * short deadline per command queued ahead of it, not by the long
-	 * user-space one, and acquiring the lock is killable.
+	 * already treated in ele_msg_send_rcv(), and closing the session also
+	 * closes any service opened on it, such as storage.
+	 *
+	 * Who waits depends on whether a signal can still end the wait. A task
+	 * that called close() can be killed out of the killable waits in
+	 * ele_msg_send_rcv(), so it closes the session itself. A task in
+	 * do_exit(), or a kernel thread running a delayed fput, cannot: the
+	 * fatal signal has already been dequeued, or there never is one, and
+	 * the lock holder may be waiting on firmware for the long user-space
+	 * timeout, or on firmware that is waiting on this very task. Such a
+	 * task hands the handle to se_deferred_close_work() and returns, so
+	 * that it never sleeps behind se_if_cmd_lock, and the close is still
+	 * sent once the interface is free.
 	 */
-	if (dev_ctx->sess_hdl && se_close_session(priv, dev_ctx->sess_hdl))
-		dev_err(priv->dev, "failed to close session.\n");
+	if (dev_ctx->sess_hdl) {
+		bool defer = current->flags & (PF_EXITING | PF_KTHREAD);
+
+		if (!defer) {
+			int ret = se_close_session(priv, dev_ctx->sess_hdl);
+
+			/*
+			 * An unusable interface is not an answer about this
+			 * handle, so the close still has to happen. Both
+			 * errors say the exchange never reached firmware: the
+			 * circuit breaker refused it, or it timed out in turn.
+			 * That is likely here, because the breaker is open
+			 * exactly when a client has just abandoned a command
+			 * and is now closing its device. Hand the handle over
+			 * instead of dropping it, and the work retries when
+			 * the breaker closes.
+			 *
+			 * Any other failure is final: firmware has answered
+			 * for this handle, so there is nothing left to retry.
+			 * -EINTR is one of those as far as the handle goes,
+			 * and is reported separately so that a signal is
+			 * distinguishable from an unusable interface.
+			 */
+			if (ret == -EBUSY || ret == -ETIMEDOUT)
+				defer = true;
+			else if (ret == -EINTR)
+				dev_err(priv->dev,
+					"%s: interrupted closing session 0x%x.\n",
+					dev_ctx->devname, dev_ctx->sess_hdl);
+			else if (ret)
+				dev_err(priv->dev, "failed to close session.\n");
+		}
+
+		if (defer && se_defer_close_session(priv, dev_ctx->sess_hdl))
+			dev_err(priv->dev, "%s: failed to defer close of session 0x%x.\n",
+				dev_ctx->devname, dev_ctx->sess_hdl);
+
+		dev_ctx->sess_hdl = 0;
+	}
 
 	/* check if this device was registered as command receiver. */
 	if (priv->cmd_receiver_clbk_hdl.dev_ctx == dev_ctx) {
@@ -2648,6 +2875,8 @@ static void se_if_probe_cleanup(void *plat_dev)
 	/* Cancel work if it exists */
 	cancel_work_sync(&se_fw_load_work);
 
+	se_flush_deferred_close(priv);
+
 	/* In se_if_request_channel(), passed the clean-up functional
 	 * pointer reference as action to devm_add_action().
 	 * No need to free the mbox channels here.
@@ -2736,6 +2965,11 @@ static int se_if_probe(struct platform_device *pdev)
 	priv->if_defs = &info->if_defs;
 	dev_set_drvdata(dev, priv);
 
+	/* Before se_if_probe_cleanup() can run, as it flushes this. */
+	spin_lock_init(&priv->deferred_close.lock);
+	INIT_LIST_HEAD(&priv->deferred_close.list);
+	INIT_WORK(&priv->deferred_close.work, se_deferred_close_work);
+
 	if (info->se_if_early_init) {
 		/* start initializing ele/v2x fw */
 		ret = info->se_if_early_init(priv);
@@ -2814,6 +3048,7 @@ static int se_if_probe(struct platform_device *pdev)
 	/* Initialize circuit breaker state */
 	atomic_set(&priv->fw_busy, 0);
 	init_waitqueue_head(&priv->fw_busy_wq);
+
 	atomic_set(&priv->timeout_count, 0);
 	atomic_set(&priv->recovery_count, 0);
 
