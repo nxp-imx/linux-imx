@@ -225,6 +225,7 @@ int ele_msg_send_rcv(struct se_if_device_ctx *dev_ctx,
 {
 	struct se_if_priv *priv = dev_ctx->priv;
 	struct task_struct *msg_excl_owner;
+	bool breaker_waited = false;
 	int err;
 
 	/*
@@ -244,45 +245,92 @@ int ele_msg_send_rcv(struct se_if_device_ctx *dev_ctx,
 		return err;
 
 	/*
-	 * A flow that reserved the interface via se_reserve_msg_if() owns it
-	 * until it releases it, because firmware must see that flow's
-	 * messages with nothing in between. The owner has to be tested with
-	 * se_if_cmd_lock held: a reservation can be published while this task
-	 * is waiting for the lock, so a test made before acquiring it can go
-	 * stale and let a command through in the middle of the reserved
-	 * sequence.
+	 * Two conditions must hold, with se_if_cmd_lock held, before a command
+	 * may be sent:
 	 *
-	 * Drop the lock and wait for the reservation to be released rather
-	 * than failing the command. The reserving flows are short, do not
-	 * wait on any user-space task, and only run on the internal context
-	 * with its short deadline, so waiting here cannot close a cycle with
-	 * firmware. The wait is killable so a task being killed still leaves
-	 * promptly.
+	 *  - No other task holds a reservation. A flow that reserved the
+	 *    interface via se_reserve_msg_if() owns it until it releases it,
+	 *    because firmware must see that flow's messages with nothing in
+	 *    between. Wait for the release rather than failing the command:
+	 *    the reserving flows are short, do not wait on any user-space
+	 *    task, and run on the internal context with its short deadline,
+	 *    so waiting here cannot close a cycle with firmware.
+	 *
+	 *  - The circuit breaker is closed. When it is open, a previous
+	 *    command gave up before firmware answered it, so firmware still
+	 *    owes a response. It cannot be told to forget it, and a response
+	 *    carries no transaction identifier, only the command id that
+	 *    se_val_rsp_hdr_n_status() checks, so sending now risks that stale
+	 *    response being accepted as the answer to this command. Wait for
+	 *    the late response to close the breaker, which in practice it
+	 *    does shortly afterwards.
+	 *
+	 * Every wait drops the lock, so either condition can change while this
+	 * task sleeps: a reservation can be published while it waits for the
+	 * breaker, and the breaker can open again while it waits for a
+	 * reservation. Test both again after every wait, never only the one
+	 * that was waited for.
+	 *
+	 * The breaker is waited for once per command, bounded by the internal
+	 * context's response deadline whoever the caller is. A late response
+	 * arrives within that time if firmware is merely slow; if it has not
+	 * arrived by then, firmware is unresponsive and the command is refused
+	 * with -EBUSY rather than held for the caller's own deadline, which
+	 * for a user-space context is the long timeout. A single wait also
+	 * cannot be extended by breakers that other timing-out commands keep
+	 * rearming.
+	 *
+	 * Both waits are killable, so a task being killed leaves promptly.
 	 */
-	while (true) {
+	for (;;) {
 		msg_excl_owner = READ_ONCE(priv->msg_excl_flow.msg_excl_owner);
-		if (!msg_excl_owner || msg_excl_owner == current)
+		if (msg_excl_owner && msg_excl_owner != current) {
+			mutex_unlock(&priv->se_if_cmd_lock);
+			dev_dbg(priv->dev,
+				"%s: SE interface reserved by another flow, waiting\n",
+				dev_ctx->devname);
+
+			if (wait_event_killable(priv->msg_excl_flow.msg_excl_wq,
+						!READ_ONCE(priv->msg_excl_flow.msg_excl_owner)))
+				return -EINTR;
+		} else if (atomic_read(&priv->fw_busy)) {
+			long breaker_wait;
+
+			if (breaker_waited) {
+				dev_dbg(priv->dev,
+					"%s: ELE still unresponsive, rejecting command\n",
+					dev_ctx->devname);
+				err = -EBUSY;
+				goto unlock;
+			}
+			breaker_waited = true;
+
+			/*
+			 * Bound the wait by the internal context's deadline,
+			 * not the caller's. priv_dev_ctx is ch_id 0, which
+			 * never carries the long user-space timeout, so a
+			 * client is refused in bounded time instead of being
+			 * held for its own much longer deadline.
+			 */
+			breaker_wait =
+			  msecs_to_jiffies(se_get_rcv_msg_timeout(priv->priv_dev_ctx));
+
+			mutex_unlock(&priv->se_if_cmd_lock);
+			dev_dbg(priv->dev,
+				"%s: ELE unresponsive, waiting for the circuit breaker to close\n",
+				dev_ctx->devname);
+
+			if (wait_event_killable_timeout(priv->fw_busy_wq,
+							!atomic_read(&priv->fw_busy),
+							breaker_wait) < 0)
+				return -EINTR;
+		} else {
 			break;
-
-		mutex_unlock(&priv->se_if_cmd_lock);
-		dev_dbg(priv->dev,
-			"%s: SE interface reserved by another flow, waiting\n",
-			dev_ctx->devname);
-
-		if (wait_event_killable(priv->msg_excl_flow.msg_excl_wq,
-					!READ_ONCE(priv->msg_excl_flow.msg_excl_owner)))
-			return -EINTR;
+		}
 
 		err = mutex_lock_killable(&priv->se_if_cmd_lock);
 		if (err)
 			return err;
-	}
-
-	if (atomic_read(&priv->fw_busy)) {
-		dev_dbg(priv->dev, "%s: ELE became unresponsive while waiting for mutex\n",
-			dev_ctx->devname);
-		err = -EBUSY;
-		goto unlock;
 	}
 
 	/* Capture request timer */
@@ -455,6 +503,15 @@ void se_if_rx_callback(struct mbox_client *mbox_cl, void *msg)
 			/* Close circuit breaker on spinlock race */
 			atomic_set(&priv->fw_busy, 0);
 			spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
+
+			/*
+			 * Let commands that were waiting for the breaker to
+			 * close proceed. Done after clbk_rx_lock is dropped:
+			 * this runs in the MU interrupt handler, and waking a
+			 * queue under the lock would extend the time interrupts
+			 * are disabled for no benefit.
+			 */
+			wake_up_all(&priv->fw_busy_wq);
 
 			atomic_inc(&priv->recovery_count);
 			dev_info(dev, "ELE responded (late), "

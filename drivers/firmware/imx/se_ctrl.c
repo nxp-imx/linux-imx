@@ -682,6 +682,8 @@ static ssize_t circuit_breaker_reset_store(struct device *dev,
 	struct se_if_priv *priv = dev_get_drvdata(dev);
 
 	atomic_set(&priv->fw_busy, 0);
+	/* Let commands that were waiting for the breaker to close proceed. */
+	wake_up_all(&priv->fw_busy_wq);
 	dev_info(dev, "Circuit breaker manually reset\n");
 
 	return count;
@@ -2811,6 +2813,7 @@ static int se_if_probe(struct platform_device *pdev)
 
 	/* Initialize circuit breaker state */
 	atomic_set(&priv->fw_busy, 0);
+	init_waitqueue_head(&priv->fw_busy_wq);
 	atomic_set(&priv->timeout_count, 0);
 	atomic_set(&priv->recovery_count, 0);
 

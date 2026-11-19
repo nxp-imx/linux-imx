@@ -168,9 +168,11 @@ struct se_if_priv {
 	/*
 	 * Circuit breaker: set on timeout, cleared when ELE responds.
 	 * Prevents hammering ELE when it's overloaded (OP-TEE contention).
-	 * Accessed from both process and ISR context → use atomic ops.
+	 * Accessed from both process and ISR context, use atomic ops.
 	 */
 	atomic_t fw_busy;
+	/* Woken when the circuit breaker closes. */
+	wait_queue_head_t fw_busy_wq;
 	/*
 	 * Reservation for a multi-message flow that must not be
 	 * interleaved with other commands, such as the voltage change.
