@@ -89,6 +89,17 @@ struct se_if_device_ctx {
 
 	struct mutex fops_lock;
 
+	/*
+	 * Which class of response deadline applies to commands sent on this
+	 * context: the long one for a user-space context, the settable
+	 * default for the driver's internal context. Set once when the
+	 * context is created, so the in-kernel users of priv_dev_ctx can read
+	 * it without fops_lock. The deadline itself is resolved per wait by
+	 * se_get_rcv_msg_timeout(), so a sysfs write is picked up by the next
+	 * command rather than only by contexts created afterwards.
+	 */
+	bool use_long_rcv_timeout;
+
 	struct se_shared_mem_mgmt_info se_shared_mem_mgmt;
 	struct list_head link;
 
@@ -202,4 +213,5 @@ char *get_se_if_name(u8 se_if_id);
 int get_shared_mem_slot(struct se_if_device_ctx *dev_ctx, u32 flags,
 			u32 length, dma_addr_t *ele_dma_addr, void **ptr);
 void se_dev_ctx_shared_mem_cleanup(struct se_if_device_ctx *dev_ctx);
+u32 se_get_rcv_msg_timeout(struct se_if_device_ctx *dev_ctx);
 #endif

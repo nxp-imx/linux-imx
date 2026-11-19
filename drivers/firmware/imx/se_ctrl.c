@@ -45,6 +45,18 @@
 #define SOC_ID_MASK_IMX94X		0xFFF0
 #define SOC_ID_MASK_IMX952		0xFFF0
 #define SOC_ID_MASK_IMX95		0xFF00
+/*
+ * Default response timeout, in ms, for a plain command, used for the driver's
+ * internal device context. Two bounds apply. It must stay well below the 120 s
+ * hung-task watchdog threshold, so that a stalled firmware is reported as a
+ * timeout by the driver rather than as a hung task by the kernel. It must also
+ * stay above the slowest response a working firmware can give, because every
+ * timeout opens the circuit breaker and makes the driver reject unrelated
+ * commands until firmware answers. Measured on i.MX93 with the hardware RNG
+ * running alongside a loaded enclave, 3000 ms is below that second bound: it
+ * produced timeouts whose responses arrived 0.1 s to 2 s afterwards, which
+ * 5000 ms does not.
+ */
 #define SE_RCV_MSG_DEFAULT_TIMEOUT	5000
 #define SE_RCV_MSG_LONG_TIMEOUT		5000000
 #define IMX_SE_LOG_PATH			"/var/lib/se_"
@@ -58,7 +70,12 @@
 
 static int se_log;
 static struct kobject *se_kobj;
-u32 se_rcv_msg_timeout = SE_RCV_MSG_DEFAULT_TIMEOUT;
+/*
+ * Response timeout, in ms, for the driver's internal device context.
+ * Settable via sysfs and read at the start of each wait, so a write applies
+ * to the next command rather than only to contexts created after it.
+ */
+static u32 se_rcv_msg_timeout = SE_RCV_MSG_DEFAULT_TIMEOUT;
 
 static struct work_struct se_fw_load_work;
 
@@ -684,6 +701,39 @@ static const struct attribute_group se_dev_attr_group = {
 	.name = "ele_stats",  /* Creates a subdirectory */
 };
 
+/**
+ * se_get_rcv_msg_timeout() - response deadline for a command on this context.
+ * @dev_ctx: device context the command is sent on.
+ *
+ * Read once at the start of each wait rather than cached when the context is
+ * created, so that a write to /sys/kernel/se/se_rcv_msg_timeout takes effect
+ * on the next command instead of only on contexts opened afterwards.
+ *
+ * A user-space context keeps the long timeout while the settable value is
+ * still at its default, because such a context may issue operations that
+ * legitimately run for minutes and must not be held to the short deadline.
+ * Once a different value has been written it governs these contexts too, so
+ * that the deadline can be tuned at runtime. The driver's internal context
+ * always follows the settable value.
+ *
+ * Return: the timeout in ms.
+ */
+u32 se_get_rcv_msg_timeout(struct se_if_device_ctx *dev_ctx)
+{
+	u32 timeout = READ_ONCE(se_rcv_msg_timeout);
+
+	/*
+	 * The default is what the value holds until someone writes to sysfs,
+	 * so comparing against it is how "left alone" is distinguished from
+	 * "deliberately set". Writing the default back is therefore not
+	 * distinguishable from never having written at all, and leaves these
+	 * contexts on the long timeout.
+	 */
+	if (dev_ctx->use_long_rcv_timeout && timeout == SE_RCV_MSG_DEFAULT_TIMEOUT)
+		return SE_RCV_MSG_LONG_TIMEOUT;
+
+	return timeout;
+}
 char *get_se_if_name(u8 se_if_id)
 {
 	switch (se_if_id) {
@@ -707,8 +757,12 @@ char *get_se_if_name(u8 se_if_id)
  * echo 1 > /sys/kernel/se/se_log // enable logging
  * echo 0 > /sys/kernel/se/se_log // disable logging
  *
- * se_rcv_msg_timeout: to change the rcv_msg timeout value in jiffies for
- *                     the operations that take more time.
+ * se_rcv_msg_timeout: to change the rcv_msg timeout, in ms. It applies from
+ *                     the next command sent, on contexts that already exist
+ *                     as well as on ones opened later. Writing a value other
+ *                     than the default applies it to user-space contexts too,
+ *                     which otherwise use the long timeout for the operations
+ *                     that take more time.
  * echo 180000 > /sys/kernel/se/se_rcv_msg_timeout
  *
  * se_load_fw: to trigger firmware load
@@ -729,7 +783,11 @@ static ssize_t se_store(struct kobject *kobj,
 	if (strcmp(attr->attr.name, "se_log") == 0) {
 		se_log = var;
 	} else if (strcmp(attr->attr.name, "se_rcv_msg_timeout") == 0) {
-		se_rcv_msg_timeout = var;
+		if (var <= 0) {
+			pr_err("Receive timeout must be a positive number of ms\n");
+			return -EINVAL;
+		}
+		WRITE_ONCE(se_rcv_msg_timeout, var);
 	} else if (strcmp(attr->attr.name, "se_load_fw") == 0) {
 		if (var != VAL_TO_REQ_LOADING_RUNTIME_FW ) {
 			pr_err("Invalid value. Write 1 to trigger firmware load\n");
@@ -750,7 +808,7 @@ static ssize_t se_store(struct kobject *kobj,
  *
  * se_log: to know SE logging is enabled/disabled
  *
- * se_rcv_msg_timeout: to read the current rcv_msg timeout value in jiffies
+ * se_rcv_msg_timeout: to read the current rcv_msg timeout value, in ms
  *
  * se_load_fw: to check if firmware is loaded
  */
@@ -1556,6 +1614,16 @@ static int init_device_context(struct se_if_priv *priv, int ch_id,
 
 	mutex_init(&dev_ctx->fops_lock);
 
+	/*
+	 * ch_id 0 is the driver's internal context, used for probe-time and
+	 * PM transactions. Those are plain commands, so they keep the
+	 * default timeout. A user-space context may issue long-running
+	 * operations such as key generation or attestation, so it gets the
+	 * long timeout. Which one applies is a property of the context, so a
+	 * slow command on one cannot stretch another context's deadline.
+	 */
+	dev_ctx->use_long_rcv_timeout = ch_id != 0;
+
 	*new_dev_ctx = dev_ctx;
 
 	ret = init_se_shared_mem(dev_ctx);
@@ -1684,10 +1752,6 @@ static int se_ioctl_cmd_snd_rcv_rsp_handler(struct se_if_device_ctx *dev_ctx,
 			goto exit;
 		}
 	}
-
-	se_rcv_msg_timeout =
-		(se_rcv_msg_timeout == SE_RCV_MSG_DEFAULT_TIMEOUT) ? SE_RCV_MSG_LONG_TIMEOUT
-								   : se_rcv_msg_timeout;
 
 	err = ele_msg_send_rcv(dev_ctx,
 			       tx_msg,
@@ -2812,8 +2876,6 @@ static int se_suspend(struct device *dev)
 	struct se_fw_load_info *load_fw;
 	struct se_if_node_info *info;
 	int ret = 0;
-
-	se_rcv_msg_timeout = SE_RCV_MSG_DEFAULT_TIMEOUT;
 
 	if (priv->if_defs->se_if_type == SE_TYPE_ID_V2X_DBG) {
 		ret = v2x_suspend(priv);

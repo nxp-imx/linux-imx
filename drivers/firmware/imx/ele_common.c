@@ -13,8 +13,6 @@
 #include "se_msg_sqfl_ctrl.h"
 #include "v2x_base_msg.h"
 
-extern u32 se_rcv_msg_timeout;
-
 u32 se_add_msg_crc(u32 *msg, u32 msg_len)
 {
 	u32 nb_words = msg_len / (u32)sizeof(u32);
@@ -46,11 +44,14 @@ int ele_msg_rcv(struct se_if_device_ctx *dev_ctx,
 	 * limit. Select on the handle rather than on the caller: the command
 	 * receiver also sends commands of its own, and FW must answer those
 	 * in a finite time like any other. Take the deadline once, so that
-	 * it covers the whole call.
+	 * it covers the whole call, and read the timeout here rather than
+	 * using a value cached when the context was created, so that a sysfs
+	 * change applies from the next command.
 	 */
 	wait_timeout_enabled = (se_clbk_hdl == &priv->waiting_rsp_clbk_hdl);
 	if (wait_timeout_enabled)
-		deadline_jiffies = jiffies + msecs_to_jiffies(se_rcv_msg_timeout);
+		deadline_jiffies = jiffies +
+			msecs_to_jiffies(se_get_rcv_msg_timeout(dev_ctx));
 
 	do {
 		if (!wait_timeout_enabled) {
