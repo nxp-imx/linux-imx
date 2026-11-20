@@ -569,6 +569,7 @@
   devres_remove_group
   dev_set_name
   _dev_warn
+  disable_delayed_work_sync
   disable_irq
   disable_irq_nosync
   disable_percpu_irq
@@ -1024,8 +1025,10 @@
   ehci_setup
   ehci_suspend
   em_dev_register_perf_domain
+  enable_delayed_work
   enable_irq
   enable_percpu_irq
+  enable_work
   ether_setup
   eth_header_parse_protocol
   eth_mac_addr
