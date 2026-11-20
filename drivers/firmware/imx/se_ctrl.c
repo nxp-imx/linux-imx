@@ -655,6 +655,16 @@ static ssize_t timeout_count_show(struct device *dev,
 
 static DEVICE_ATTR_RO(timeout_count);
 
+static ssize_t abandon_count_show(struct device *dev,
+				  struct device_attribute *attr,
+				  char *buf)
+{
+	struct se_if_priv *priv = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", atomic_read(&priv->abandon_count));
+}
+static DEVICE_ATTR_RO(abandon_count);
+
 static ssize_t recovery_count_show(struct device *dev,
 				   struct device_attribute *attr,
 				   char *buf)
@@ -698,6 +708,7 @@ static DEVICE_ATTR_WO(circuit_breaker_reset);
 
 static struct attribute *se_dev_attrs[] = {
 	&dev_attr_timeout_count.attr,
+	&dev_attr_abandon_count.attr,
 	&dev_attr_recovery_count.attr,
 	&dev_attr_circuit_breaker_state.attr,
 	&dev_attr_circuit_breaker_reset.attr,
@@ -3414,6 +3425,7 @@ static int se_if_probe(struct platform_device *pdev)
 	init_waitqueue_head(&priv->fw_busy_wq);
 
 	atomic_set(&priv->timeout_count, 0);
+	atomic_set(&priv->abandon_count, 0);
 	atomic_set(&priv->recovery_count, 0);
 
 	init_completion(&priv->waiting_rsp_clbk_hdl.done);

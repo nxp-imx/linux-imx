@@ -120,6 +120,20 @@ int ele_msg_rcv(struct se_if_device_ctx *dev_ctx,
 				se_clbk_hdl->rx_msg = NULL;
 				se_mark_fw_busy(priv, dev_ctx);
 				spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
+				/*
+				 * Counted apart from timeout_count: the
+				 * breaker is open either way, but firmware
+				 * was given no chance to miss its deadline
+				 * here, so calling this a timeout would
+				 * misreport it. Logged because otherwise the
+				 * breaker is found open with nothing in the
+				 * log to say what opened it.
+				 */
+				atomic_inc(&priv->abandon_count);
+				dev_warn(priv->dev,
+					 "%s: command abandoned on a fatal signal (abandon #%d), ELE still owes a response.\n",
+					 dev_ctx->devname,
+					 atomic_read(&priv->abandon_count));
 			}
 			err = -EINTR;
 			break;
