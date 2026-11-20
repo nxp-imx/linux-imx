@@ -290,10 +290,14 @@ struct se_if_priv {
 	/*
 	 * Telemetry: track timeout and recovery events.
 	 * timeout_count: incremented each time a command times out
+	 * abandon_count: incremented each time a command is abandoned on a
+	 *                fatal signal, which opens the breaker just as a
+	 *                timeout does but is not a timeout
 	 * recovery_count: incremented each time circuit breaker closes
 	 * Accessed from both process and ISR context → use atomic_t
 	 */
 	atomic_t timeout_count;
+	atomic_t abandon_count;
 	atomic_t recovery_count;
 };
 
