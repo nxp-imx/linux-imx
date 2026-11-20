@@ -20,6 +20,13 @@
 #define RES_STATUS(x)			FIELD_GET(0x000000ff, x)
 #define MAX_DATA_SIZE_PER_USER		(128 * 1024)
 #define MAX_NVM_MSG_LEN			(256)
+/*
+ * Upper bound on a firmware response snapshot taken for recovery. Only the
+ * header and the first data words are parsed, so this does not have to hold
+ * the largest possible reply.
+ */
+#define MAX_LATE_RSP_SZ			(32)
+#define MAX_DEVNAME_SZ			(64)
 #define MESSAGING_VERSION_2		0x2
 #define MESSAGING_VERSION_6		0x6
 #define MESSAGING_VERSION_7		0x7
@@ -60,6 +67,54 @@ struct se_clbk_handle {
 struct se_deferred_close {
 	struct list_head link;
 	u32 sess_hdl;
+};
+
+/*
+ * State for the circuit breaker and the recovery of what a timed-out
+ * command left behind in firmware. See se_mark_fw_busy() and
+ * se_clear_fw_busy().
+ *
+ * All of it is protected by priv->clbk_rx_lock, which the timeout path and
+ * the mailbox callback already hold where they publish this state. Using
+ * that one lock is what serialises a task giving up on a command against
+ * the interrupt that delivers its response.
+ */
+struct fw_busy_info {
+	/*
+	 * Context whose command timed out, parked so the recovery can tell
+	 * whether a handle was left open and on whose behalf.
+	 */
+	struct se_if_device_ctx *dev_ctx;
+
+	/* Copy of dev_ctx->devname: the context may be freed before this runs. */
+	char devname[MAX_DEVNAME_SZ];
+
+	/*
+	 * The late response, snapshot by the interrupt handler before the
+	 * breaker is closed, so the recovery can parse it in task context.
+	 * Valid only while have_rsp is set.
+	 */
+	u8 late_rsp[MAX_LATE_RSP_SZ];
+	bool have_rsp;
+
+	/*
+	 * The shared buffer of the stranded context, handed over rather than
+	 * freed by the task that gave up: firmware may still be reading the
+	 * input staged in it. Released once the response has arrived, by
+	 * which point firmware is done with it. See cleanup_se_shared_mem().
+	 */
+	void *buf_ptr;
+	dma_addr_t buf_dma_addr;
+
+	/*
+	 * The task running se_clear_fw_busy(), while it is running. It is the
+	 * only caller allowed through an open breaker, so that the close it
+	 * sends reaches firmware while every other command is still refused.
+	 */
+	struct task_struct *recovery_task;
+
+	/* Runs se_clear_fw_busy(), queued when the late response arrives. */
+	struct work_struct work;
 };
 
 struct se_imem_buf {
@@ -185,6 +240,9 @@ struct se_if_priv {
 	atomic_t fw_busy;
 	/* Woken when the circuit breaker closes. */
 	wait_queue_head_t fw_busy_wq;
+
+	/* What a timed-out command left in firmware, and its recovery. */
+	struct fw_busy_info fw_busy_info;
 	/*
 	 * Reservation for a multi-message flow that must not be
 	 * interleaved with other commands, such as the voltage change.
@@ -255,5 +313,8 @@ void se_dev_ctx_shared_mem_cleanup(struct se_if_device_ctx *dev_ctx);
 int se_reserve_msg_if(struct se_if_priv *priv);
 void se_release_msg_if(struct se_if_priv *priv);
 void se_kick_deferred_close(struct se_if_priv *priv);
+void se_mark_fw_busy(struct se_if_priv *priv, struct se_if_device_ctx *dev_ctx);
+void se_snapshot_late_rsp(struct se_if_priv *priv, void *msg, u32 msg_sz);
+void se_queue_fw_busy_recovery(struct se_if_priv *priv);
 u32 se_get_rcv_msg_timeout(struct se_if_device_ctx *dev_ctx);
 #endif
