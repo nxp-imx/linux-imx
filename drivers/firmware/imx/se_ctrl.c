@@ -675,16 +675,21 @@ static ssize_t circuit_breaker_state_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(circuit_breaker_state);
 
+static void se_clear_fw_busy(struct se_if_priv *priv);
+
 static ssize_t circuit_breaker_reset_store(struct device *dev,
 					   struct device_attribute *attr,
 					   const char *buf, size_t count)
 {
 	struct se_if_priv *priv = dev_get_drvdata(dev);
 
-	atomic_set(&priv->fw_busy, 0);
-	/* Let commands that were waiting for the breaker to close proceed. */
-	wake_up_all(&priv->fw_busy_wq);
-	se_kick_deferred_close(priv);
+	/*
+	 * Go through the same recovery as a late response, so that a handle
+	 * firmware granted to a caller that has gone is still closed if the
+	 * response did arrive. With no response recorded this just closes
+	 * the breaker, wakes the waiters and retries the deferred closes.
+	 */
+	se_clear_fw_busy(priv);
 	dev_info(dev, "Circuit breaker manually reset\n");
 
 	return count;
@@ -1472,10 +1477,62 @@ static int init_se_shared_mem(struct se_if_device_ctx *dev_ctx)
 	return 0;
 }
 
-static void cleanup_se_shared_mem(struct se_if_device_ctx *dev_ctx)
+/*
+ * se_ctx_is_stranded() - is firmware still owed this context's response?
+ * @priv: SE interface private data.
+ * @dev_ctx: context to test.
+ *
+ * True when the circuit breaker is open on behalf of this very context, so
+ * firmware has a command of its own outstanding and may still be reading
+ * the input staged in its shared buffer, or writing the response.
+ *
+ * This is the fact that decides whether that buffer may be touched. The
+ * amount staged in it is not: se_dev_ctx_shared_mem_cleanup() resets pos,
+ * and the callers run it first, so a test on pos always reports an idle
+ * context.
+ */
+static bool se_ctx_is_stranded(struct se_if_priv *priv,
+			       struct se_if_device_ctx *dev_ctx)
+{
+	unsigned long flags;
+	bool stranded;
+
+	spin_lock_irqsave(&priv->clbk_rx_lock, flags);
+	stranded = atomic_read(&priv->fw_busy) &&
+		   priv->fw_busy_info.dev_ctx == dev_ctx;
+	spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
+
+	return stranded;
+}
+
+/*
+ * cleanup_se_shared_mem() - release a context's shared memory.
+ * @dev_ctx: device context being torn down.
+ * @reclaim: free the DMA buffer even if data is still staged for firmware.
+ *
+ * Firmware learns the address of the non-secure buffer from the input
+ * descriptors staged in it, and keeps writing there for as long as it owes
+ * a response. A client that timed out or was killed leaves the circuit
+ * breaker open with exactly that debt outstanding, so freeing the buffer
+ * on its behalf would hand firmware a DMA target that the allocator may
+ * have given to someone else.
+ *
+ * With @reclaim false the buffer is therefore released only when nothing
+ * is staged; otherwise it is deliberately abandoned. That leaks at most
+ * MAX_DATA_SIZE_PER_USER per such client, which is the price of not
+ * corrupting whatever would have been allocated in its place.
+ *
+ * @reclaim is for teardown, where the DMA configuration is about to go
+ * away and the buffer has to be released whatever firmware still intends
+ * to do with it.
+ */
+static void cleanup_se_shared_mem(struct se_if_device_ctx *dev_ctx, bool reclaim)
 {
 	struct se_shared_mem_mgmt_info *se_shared_mem_mgmt = &dev_ctx->se_shared_mem_mgmt;
 	struct se_if_priv *priv = dev_ctx->priv;
+	unsigned long flags;
+	bool free_dma_buf;
+	void *slot_taken;
 
 	/* Unmap secure memory shared buffer. */
 	if (se_shared_mem_mgmt->secure_mem.ptr)
@@ -1487,11 +1544,60 @@ static void cleanup_se_shared_mem(struct se_if_device_ctx *dev_ctx)
 	se_shared_mem_mgmt->secure_mem.size = 0;
 	se_shared_mem_mgmt->secure_mem.pos = 0;
 
-	/* Free non-secure shared buffer. */
-	dma_free_coherent(priv->dev, MAX_DATA_SIZE_PER_USER,
-			  se_shared_mem_mgmt->non_secure_mem.ptr,
-			  se_shared_mem_mgmt->non_secure_mem.dma_addr);
+	/*
+	 * Nothing was ever allocated, so there is nothing to free. Guards a
+	 * probe that failed before init_se_shared_mem() succeeded.
+	 */
+	if (!se_shared_mem_mgmt->non_secure_mem.ptr)
+		return;
 
+	/*
+	 * Firmware may still be reading this buffer, or about to write the
+	 * response into it, exactly when it still owes this context an
+	 * answer. Hand the buffer to the recovery in that case:
+	 * se_clear_fw_busy() releases it once the response has arrived, by
+	 * which point firmware is done with it. Only one context can be
+	 * stranded at a time, because the breaker records the first timeout
+	 * and refuses every command after it.
+	 */
+	free_dma_buf = reclaim || !se_ctx_is_stranded(priv, dev_ctx);
+
+	if (free_dma_buf) {
+		dma_free_coherent(priv->dev, MAX_DATA_SIZE_PER_USER,
+				  se_shared_mem_mgmt->non_secure_mem.ptr,
+				  se_shared_mem_mgmt->non_secure_mem.dma_addr);
+	} else {
+		spin_lock_irqsave(&priv->clbk_rx_lock, flags);
+		slot_taken = priv->fw_busy_info.buf_ptr;
+		if (!slot_taken) {
+			priv->fw_busy_info.buf_ptr =
+				se_shared_mem_mgmt->non_secure_mem.ptr;
+			priv->fw_busy_info.buf_dma_addr =
+				se_shared_mem_mgmt->non_secure_mem.dma_addr;
+		}
+		/*
+		 * Stop matching this context. It is about to be freed, and
+		 * kzalloc() can hand the same address to the next open(),
+		 * which would then be taken for the stranded one. From here
+		 * the parked buffer is the only record the recovery needs.
+		 */
+		priv->fw_busy_info.dev_ctx = NULL;
+		spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
+
+		if (slot_taken)
+			dev_warn(priv->dev,
+				 "%s: a buffer is already held for recovery, leaking this one.\n",
+				 dev_ctx->devname);
+		else
+			dev_dbg(priv->dev,
+				"%s: shared buffer held for recovery, ELE still owes a response.\n",
+				dev_ctx->devname);
+	}
+
+	/*
+	 * Drop the tracking either way. Where the buffer was handed over,
+	 * this is what stops a later pass from freeing it a second time.
+	 */
 	se_shared_mem_mgmt->non_secure_mem.ptr = NULL;
 	se_shared_mem_mgmt->non_secure_mem.dma_addr = 0;
 	se_shared_mem_mgmt->non_secure_mem.size = 0;
@@ -1550,13 +1656,22 @@ void se_dev_ctx_shared_mem_cleanup(struct se_if_device_ctx *dev_ctx)
 						&se_shared_mem_mgmt->pending_out};
 	struct mu_mem_info *mu_mem = &dev_ctx->priv->mu_mem;
 	struct se_buf_desc *b_desc, *temp;
+	bool stranded;
 	int i;
+
+	/*
+	 * Leave the staged data alone if firmware still owes this context a
+	 * response: it may be reading the input out of these buffers, and
+	 * zeroing them under it corrupts the command in flight. The
+	 * descriptors are still released; only the contents are left.
+	 */
+	stranded = se_ctx_is_stranded(dev_ctx->priv, dev_ctx);
 
 	for (i = 0; i < 2; i++) {
 		list_for_each_entry_safe(b_desc, temp,
 					 pending_lists[i], link) {
 
-			if (b_desc->shared_buf_ptr) {
+			if (b_desc->shared_buf_ptr && !stranded) {
 				void *p = b_desc->shared_buf_ptr;
 
 				/* use memset_io() for IO-mapped memory, memset() otherwise. */
@@ -2433,6 +2548,212 @@ exit:
 }
 
 /*
+ * se_mark_fw_busy() - open the circuit breaker and park the stranded context.
+ * @priv: SE interface private data.
+ * @dev_ctx: context whose command is being abandoned.
+ *
+ * Called with clbk_rx_lock held, from the task that gave up on a response.
+ * Firmware still owes that response, so the breaker stays open until it
+ * arrives. Park the context, and a copy of its name, so that
+ * se_clear_fw_busy() can later tell what the command left behind: the
+ * context itself may be freed before the response turns up.
+ *
+ * Only the first timeout is recorded. A second one while the breaker is
+ * already open belongs to a command that was refused, so it stranded
+ * nothing of its own.
+ */
+void se_mark_fw_busy(struct se_if_priv *priv, struct se_if_device_ctx *dev_ctx)
+{
+	struct fw_busy_info *fbusy = &priv->fw_busy_info;
+
+	lockdep_assert_held(&priv->clbk_rx_lock);
+
+	if (!atomic_xchg(&priv->fw_busy, 1)) {
+		fbusy->dev_ctx = dev_ctx;
+		fbusy->have_rsp = false;
+		if (dev_ctx && dev_ctx->devname)
+			strscpy(fbusy->devname, dev_ctx->devname,
+				sizeof(fbusy->devname));
+		else
+			fbusy->devname[0] = '\0';
+	}
+}
+
+/*
+ * se_snapshot_late_rsp() - keep the response that closed the breaker.
+ * @priv: SE interface private data.
+ * @msg: the firmware message, as handed to the mailbox callback.
+ * @msg_sz: its length in bytes.
+ *
+ * Called from the mailbox interrupt with clbk_rx_lock held. The task that
+ * sent this command has gone, so the message is about to be dropped; copy
+ * what se_clear_fw_busy() needs to identify a handle firmware opened for
+ * a caller that is no longer there to close it.
+ *
+ * Only the header and the first data words are parsed, so a longer
+ * message is truncated rather than rejected.
+ */
+void se_snapshot_late_rsp(struct se_if_priv *priv, void *msg, u32 msg_sz)
+{
+	struct fw_busy_info *fbusy = &priv->fw_busy_info;
+
+	lockdep_assert_held(&priv->clbk_rx_lock);
+
+	if (!msg || !msg_sz)
+		return;
+
+	memcpy(fbusy->late_rsp, msg, min_t(u32, msg_sz, sizeof(fbusy->late_rsp)));
+	fbusy->have_rsp = true;
+}
+
+/*
+ * se_clear_fw_busy() - close the breaker, after recovering what was stranded.
+ * @priv: SE interface private data.
+ *
+ * A command that was abandoned may have been a session open that firmware
+ * went on to grant. The handle then exists in firmware with nobody left to
+ * close it, and sessions are a finite resource, so it would be leaked for
+ * as long as the driver stays loaded.
+ *
+ * Reserve the interface before closing it. ele_msg_send_rcv() admits only
+ * the reservation owner while the breaker is open, so the close goes
+ * through while every other caller is still refused; the breaker is
+ * cleared once the recovery is done.
+ */
+static void se_clear_fw_busy(struct se_if_priv *priv)
+{
+	struct fw_busy_info *fbusy = &priv->fw_busy_info;
+	u8 rsp[MAX_LATE_RSP_SZ];
+	struct se_msg_hdr *hdr;
+	bool have_rsp;
+	u32 sess_hdl = 0;
+	unsigned long flags;
+	void *buf_ptr;
+	dma_addr_t buf_dma_addr;
+
+	/* The parser reads the header and the first two data words. */
+	BUILD_BUG_ON(sizeof(struct se_msg_hdr) + 2 * sizeof(u32) >
+		     MAX_LATE_RSP_SZ);
+
+	/*
+	 * Consume the snapshot under the lock that published it, so a
+	 * response arriving now is either fully captured or not seen at all.
+	 * The buffer of the stranded context comes with it: taking both here
+	 * means the context is forgotten in one step.
+	 */
+	spin_lock_irqsave(&priv->clbk_rx_lock, flags);
+	have_rsp = fbusy->have_rsp;
+	if (have_rsp)
+		memcpy(rsp, fbusy->late_rsp, sizeof(rsp));
+	/*
+	 * Only a response proves firmware has finished with the buffer. A
+	 * manual reset closes the breaker without one, and firmware can
+	 * still DMA into the buffer afterwards, so leave it parked: it is
+	 * freed by a later recovery that does see a response, or at
+	 * teardown by se_if_probe_cleanup().
+	 */
+	if (have_rsp) {
+		buf_ptr = fbusy->buf_ptr;
+		buf_dma_addr = fbusy->buf_dma_addr;
+		fbusy->buf_ptr = NULL;
+		fbusy->buf_dma_addr = 0;
+	} else {
+		buf_ptr = NULL;
+		buf_dma_addr = 0;
+	}
+	fbusy->have_rsp = false;
+	fbusy->dev_ctx = NULL;
+	spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
+
+	/*
+	 * A session open that succeeded names its handle in the first data
+	 * word. Nothing else needs recovering here: a close that was
+	 * abandoned has already taken effect in firmware, and this driver
+	 * does not track storage handles.
+	 */
+	if (have_rsp) {
+		hdr = (struct se_msg_hdr *)rsp;
+		if (hdr->command == SE_OPEN_SESS_REQ &&
+		    hdr->tag == priv->if_defs->rsp_tag) {
+			u32 *data = (u32 *)(rsp + sizeof(*hdr));
+
+			if (data[0] == priv->if_defs->success_tag)
+				sess_hdl = data[1];
+		}
+	}
+
+	if (sess_hdl) {
+		/*
+		 * Reserving can sleep until another flow releases the
+		 * interface. A voltage change reserving at this moment waits
+		 * for the breaker while this waits for it, but that wait is
+		 * bounded by the breaker deadline, so neither is stuck.
+		 */
+		se_reserve_msg_if(priv);
+
+		/*
+		 * Admit this task through the open breaker, and only this
+		 * task. Nothing is owed at this point: a close is sent only
+		 * where a response has arrived, so firmware has answered the
+		 * command that opened the breaker.
+		 */
+		WRITE_ONCE(fbusy->recovery_task, current);
+
+		if (se_close_session(priv, sess_hdl))
+			dev_err(priv->dev,
+				"%s: failed to close stranded session 0x%x.\n",
+				fbusy->devname, sess_hdl);
+		else
+			dev_info(priv->dev,
+				 "%s: closed stranded session 0x%x.\n",
+				 fbusy->devname, sess_hdl);
+
+		WRITE_ONCE(fbusy->recovery_task, NULL);
+		se_release_msg_if(priv);
+	}
+
+	/*
+	 * Firmware has finished with the buffer of the stranded context, so
+	 * the free it was spared in cleanup_se_shared_mem() happens here.
+	 */
+	if (buf_ptr)
+		dma_free_coherent(priv->dev, MAX_DATA_SIZE_PER_USER,
+				  buf_ptr, buf_dma_addr);
+
+	/*
+	 * Closing the breaker last is what keeps a second timeout out of the
+	 * window above: se_mark_fw_busy() records only the first, and until
+	 * this point no command but the recovery's own is admitted.
+	 */
+	atomic_set(&priv->fw_busy, 0);
+	atomic_inc(&priv->recovery_count);
+
+	/* Let the commands that were refused while it was open proceed. */
+	wake_up_all(&priv->fw_busy_wq);
+	se_kick_deferred_close(priv);
+}
+
+static void se_fw_busy_work(struct work_struct *work)
+{
+	struct fw_busy_info *fbusy = container_of(work, struct fw_busy_info, work);
+	struct se_if_priv *priv = container_of(fbusy, struct se_if_priv, fw_busy_info);
+
+	se_clear_fw_busy(priv);
+}
+
+/*
+ * se_queue_fw_busy_recovery() - run the recovery for a late response.
+ * @priv: SE interface private data.
+ *
+ * Called from the mailbox interrupt. The recovery sends a command and so
+ * must sleep; defer it to a worker, which also closes the breaker.
+ */
+void se_queue_fw_busy_recovery(struct se_if_priv *priv)
+{
+	queue_work(system_long_wq, &priv->fw_busy_info.work);
+}
+
+/*
  * se_kick_deferred_close() - schedule the closing of deferred sessions.
  * @priv: SE interface private data.
  *
@@ -2705,7 +3026,7 @@ static int se_if_fops_close(struct inode *nd, struct file *fp)
 	}
 
 	se_dev_ctx_shared_mem_cleanup(dev_ctx);
-	cleanup_se_shared_mem(dev_ctx);
+	cleanup_se_shared_mem(dev_ctx, false);
 
 	priv->active_devctx_count--;
 	list_del(&dev_ctx->link);
@@ -2875,6 +3196,12 @@ static void se_if_probe_cleanup(void *plat_dev)
 	/* Cancel work if it exists */
 	cancel_work_sync(&se_fw_load_work);
 
+	/*
+	 * Before the deferred closes are flushed: this worker can queue one,
+	 * and it must not do so after that flush has run.
+	 */
+	cancel_work_sync(&priv->fw_busy_info.work);
+
 	se_flush_deferred_close(priv);
 
 	/* In se_if_request_channel(), passed the clean-up functional
@@ -2909,6 +3236,41 @@ static void se_if_probe_cleanup(void *plat_dev)
 	}
 
 	__list_del_entry(&priv->priv_data);
+
+	/*
+	 * Release the internal context's shared memory while the DMA
+	 * configuration is still in place, so it must precede
+	 * of_reserved_mem_device_release() below. reclaim is true because the
+	 * buffer cannot outlive that configuration: the ELE region is
+	 * no-map/shared-dma-pool, so freeing drops the kernel mapping while
+	 * the physical pages stay reserved, and the next probe exchanges on a
+	 * freshly allocated buffer, so a late firmware write to this one is
+	 * never read back.
+	 */
+	if (priv->priv_dev_ctx) {
+		mutex_lock(&priv->priv_dev_ctx->fops_lock);
+		cleanup_se_shared_mem(priv->priv_dev_ctx, true);
+		mutex_unlock(&priv->priv_dev_ctx->fops_lock);
+	}
+
+	/*
+	 * A buffer still held for a recovery that never came, for the same
+	 * reason and with the same caveat as the reclaim above: the DMA
+	 * configuration is going away, so it has to be released here. The
+	 * recovery that would have freed it cannot run any more, because
+	 * cancel_work_sync() above has retired the worker.
+	 */
+	if (priv->fw_busy_info.buf_ptr) {
+		dev_warn(dev,
+			 "%s: releasing a shared buffer ELE never answered for.\n",
+			 priv->fw_busy_info.devname);
+		dma_free_coherent(priv->dev, MAX_DATA_SIZE_PER_USER,
+				  priv->fw_busy_info.buf_ptr,
+				  priv->fw_busy_info.buf_dma_addr);
+		priv->fw_busy_info.buf_ptr = NULL;
+		priv->fw_busy_info.buf_dma_addr = 0;
+	}
+
 	/* No need to check, if reserved memory is allocated
 	 * before calling for its release. Or clearing the
 	 * un-set bit.
@@ -2965,7 +3327,9 @@ static int se_if_probe(struct platform_device *pdev)
 	priv->if_defs = &info->if_defs;
 	dev_set_drvdata(dev, priv);
 
-	/* Before se_if_probe_cleanup() can run, as it flushes this. */
+	/* Before se_if_probe_cleanup() can run, as it flushes these. */
+	INIT_WORK(&priv->fw_busy_info.work, se_fw_busy_work);
+
 	spin_lock_init(&priv->deferred_close.lock);
 	INIT_LIST_HEAD(&priv->deferred_close.list);
 	INIT_WORK(&priv->deferred_close.work, se_deferred_close_work);

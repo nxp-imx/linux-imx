@@ -118,7 +118,7 @@ int ele_msg_rcv(struct se_if_device_ctx *dev_ctx,
 					break;
 				}
 				se_clbk_hdl->rx_msg = NULL;
-				atomic_set(&priv->fw_busy, 1);
+				se_mark_fw_busy(priv, dev_ctx);
 				spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
 			}
 			err = -EINTR;
@@ -150,9 +150,11 @@ int ele_msg_rcv(struct se_if_device_ctx *dev_ctx,
 				}
 				se_clbk_hdl->rx_msg = NULL;
 				/*
-				 * Open circuit breaker: reject future commands until ELE responds.
+				 * Open circuit breaker: reject future commands
+				 * until ELE responds, and park what this
+				 * command may have stranded in firmware.
 				 */
-				atomic_set(&priv->fw_busy, 1);
+				se_mark_fw_busy(priv, dev_ctx);
 				spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
 				/*
 				 * Increment timeout counter for telemetry.
@@ -265,6 +267,17 @@ int ele_msg_send_rcv(struct se_if_device_ctx *dev_ctx,
 	 *    the late response to close the breaker, which in practice it
 	 *    does shortly afterwards.
 	 *
+	 * Only se_clear_fw_busy() is exempt from the breaker, and only while
+	 * it runs: that is how the close of a handle firmware granted to a
+	 * caller that has gone reaches firmware while the breaker it is
+	 * recovering from still refuses everyone else. The test is on that
+	 * task and not on the reservation, because the other reserving flows
+	 * -- a voltage change and a suspend -- must keep waiting. Firmware
+	 * still owes the timed-out response, and se_if_rx_callback() matches
+	 * a response to a waiter by nothing but rx_msg being set, so a
+	 * command admitted here would be handed the stale answer and fail
+	 * its own header check while its real answer arrived orphaned.
+	 *
 	 * Every wait drops the lock, so either condition can change while this
 	 * task sleeps: a reservation can be published while it waits for the
 	 * breaker, and the breaker can open again while it waits for a
@@ -293,7 +306,8 @@ int ele_msg_send_rcv(struct se_if_device_ctx *dev_ctx,
 			if (wait_event_killable(priv->msg_excl_flow.msg_excl_wq,
 						!READ_ONCE(priv->msg_excl_flow.msg_excl_owner)))
 				return -EINTR;
-		} else if (atomic_read(&priv->fw_busy)) {
+		} else if (atomic_read(&priv->fw_busy) &&
+			   READ_ONCE(priv->fw_busy_info.recovery_task) != current) {
 			long breaker_wait;
 
 			if (breaker_waited) {
@@ -500,25 +514,25 @@ void se_if_rx_callback(struct mbox_client *mbox_cl, void *msg)
 		se_clbk_hdl = &priv->waiting_rsp_clbk_hdl;
 		spin_lock_irqsave(&priv->clbk_rx_lock, flags);
 		if (!se_clbk_hdl->rx_msg) {
-			/* Close circuit breaker on spinlock race */
-			atomic_set(&priv->fw_busy, 0);
+			/*
+			 * Nobody is waiting for this: the command was
+			 * abandoned and the breaker is open. Keep the
+			 * response so the recovery can close a handle
+			 * firmware granted to a caller that has gone, and
+			 * let the worker close the breaker once it has.
+			 */
+			se_snapshot_late_rsp(priv, msg, rx_msg_sz);
 			spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
 
 			/*
-			 * Let commands that were waiting for the breaker to
-			 * close proceed. Done after clbk_rx_lock is dropped:
-			 * this runs in the MU interrupt handler, and waking a
-			 * queue under the lock would extend the time interrupts
-			 * are disabled for no benefit.
+			 * The breaker is closed by se_clear_fw_busy(), once it
+			 * has recovered anything this response shows was left
+			 * open in firmware. That sends a command, so it cannot
+			 * run here in the MU interrupt handler; the worker
+			 * wakes the waiters and retries the deferred closes.
 			 */
-			wake_up_all(&priv->fw_busy_wq);
-			/* Retry session closes deferred while it was busy. */
-			se_kick_deferred_close(priv);
-
-			atomic_inc(&priv->recovery_count);
-			dev_info(dev, "ELE responded (late), "
-				 "closing circuit breaker (recovery #%d).\n",
-				 atomic_read(&priv->recovery_count));
+			dev_info(dev, "ELE responded (late), recovering\n");
+			se_queue_fw_busy_recovery(priv);
 			return;
 		}
 
