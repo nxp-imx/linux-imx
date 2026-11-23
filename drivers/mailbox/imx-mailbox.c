@@ -105,7 +105,31 @@ struct imx_mu_priv {
 	u32			xcr[IMX_MU_xCR_MAX];
 	u32			num_tr;
 	u32			num_rr;
+
+	/*
+	 * Interrupt driven transfer, used when dcfg->irq_xfer is set, see
+	 * imx_mu_xfer_tx(). xfer_lock protects the tx_* fields. The rx_*
+	 * fields are only used by the RX interrupt handler, which the IRQ
+	 * core never runs concurrently with itself, and by startup and
+	 * shutdown while that interrupt is masked.
+	 */
+	spinlock_t		xfer_lock;
+	struct work_struct	tx_work;	/* Writes words on tx_cpu */
+	u32			*tx_msg;	/* Driver copy of the message */
+	u32			tx_size;	/* Words in tx_msg */
+	u32			tx_idx;		/* Next word to write */
+	bool			tx_busy;	/* A message is being sent */
+	int			tx_arm;		/* TR whose TIE is set, or -1 */
+	int			tx_cpu;		/* CPU that writes every word */
+	unsigned long		tx_start;	/* jiffies when the message was taken */
+	u32			rx_size;	/* Words of the message being read, 0 if none */
+	u32			rx_idx;		/* Next word to read */
+	int			rx_arm;		/* RR whose RIE is set, or -1 */
+	unsigned long		rx_start;	/* jiffies when the header was read */
 };
+
+/* A message the remote side takes longer than this to read is logged */
+#define IMX_MU_XFER_SLOW_MS	5000
 
 enum imx_mu_type {
 	IMX_MU_V1,
@@ -128,6 +152,8 @@ struct imx_mu_dcfg {
 	u32	xCR[IMX_MU_xCR_MAX];	/* Control Registers */
 	u32	xBUF;		/* MU Buffer Register */
 	bool	skip_suspend_flag;
+	/* TX and RX words are moved by interrupt, never by polling */
+	bool	irq_xfer;
 };
 
 #define IMX_MU_xSR_GIPn(type, x) (type & IMX_MU_V2 ? BIT(x) : BIT(28 + (3 - (x))))
@@ -263,6 +289,26 @@ static void imx_mu_xcr_set_act(struct imx_mu_priv *priv, struct imx_mu_con_priv 
 		val |= set;
 		imx_mu_write(priv, val, priv->dcfg->xCR[type]);
 	}
+	spin_unlock_irqrestore(&priv->xcr_lock, flags);
+}
+
+/*
+ * Clear @clr and set @set in control register @type. @set is skipped once the
+ * channel has been shut down, so that an interrupt handler racing with
+ * imx_mu_shutdown() cannot re-enable an interrupt that shutdown disabled.
+ */
+static void imx_mu_xcr_move(struct imx_mu_priv *priv, struct imx_mu_con_priv *cp,
+			    enum imx_mu_xcr type, u32 set, u32 clr)
+{
+	unsigned long flags;
+	u32 val;
+
+	spin_lock_irqsave(&priv->xcr_lock, flags);
+	val = imx_mu_read(priv, priv->dcfg->xCR[type]);
+	val &= ~clr;
+	if (!cp->shutdown)
+		val |= set;
+	imx_mu_write(priv, val, priv->dcfg->xCR[type]);
 	spin_unlock_irqrestore(&priv->xcr_lock, flags);
 }
 
@@ -430,6 +476,321 @@ static int imx_mu_specific_rx(struct imx_mu_priv *priv, struct imx_mu_con_priv *
 	mbox_chan_received_data(cp->chan, (void *)priv->msg);
 
 	return 0;
+}
+
+/*
+ * Interrupt driven transfer, for MUs whose remote side can leave the
+ * registers unread for minutes.
+ *
+ * The EdgeLock Enclave firmware runs on a single core and serves its MUs in
+ * turn: once it starts on a command from one MU, it does not read any other MU
+ * until that command is done. A long command from another MU, such as an
+ * RSA-4096 operation that OP-TEE issues and that takes about 240 s, leaves the
+ * Linux MU unread for that whole time, and longer if more such commands are
+ * queued ahead of it. No timeout can be picked that a working ELE never
+ * exceeds.
+ *
+ * A message longer than the MU has transmit registers therefore cannot always
+ * be written in one go, and a response can arrive in pieces. Polling for the
+ * registers, as imx_mu_specific_tx() and imx_mu_specific_rx() do, holds a CPU
+ * with interrupts off, or inside the MU interrupt handler, for that long.
+ * Giving up after a timeout is worse: the words already written stay in the
+ * MU, the ELE takes the next message as the rest of the previous one, and
+ * Linux and the ELE stay out of step until reboot.
+ *
+ * Instead, write or read the registers that are ready and let the MU tell us
+ * when the next one is: the TX interrupt of the transmit register that is to
+ * take the next word, the RX interrupt of the receive register that is to
+ * hold it. No CPU waits for the ELE, and this driver has no timeout: a message
+ * that has been started is always finished. How long to wait for a response
+ * is up to the client.
+ *
+ * The ELE checks that all words of a message come from the same bus master,
+ * and on i.MX9 each Cortex-A core is a separate one. So every word is written
+ * on tx_cpu, the CPU that started the message: from the TX interrupt when it
+ * runs there, otherwise from tx_work queued on that CPU.
+ *
+ * The message is copied to tx_msg when it is taken, and TX done is reported
+ * once the ELE has read the register that holds the last word.
+ */
+
+static u32 imx_mu_xfer_tie_mask(struct imx_mu_priv *priv)
+{
+	u32 mask = 0;
+	int i;
+
+	for (i = 0; i < priv->num_tr; i++)
+		mask |= IMX_MU_xCR_TIEn(priv->dcfg->type, i);
+
+	return mask;
+}
+
+static u32 imx_mu_xfer_rie_mask(struct imx_mu_priv *priv)
+{
+	u32 mask = 0;
+	int i;
+
+	for (i = 0; i < priv->num_rr; i++)
+		mask |= IMX_MU_xCR_RIEn(priv->dcfg->type, i);
+
+	return mask;
+}
+
+/* Move the TX interrupt to transmit register @r, or turn it off if @r < 0. */
+static void imx_mu_xfer_tx_arm(struct imx_mu_priv *priv,
+			       struct imx_mu_con_priv *cp, int r)
+{
+	u32 type = priv->dcfg->type;
+	u32 set = 0, clr = 0;
+
+	lockdep_assert_held(&priv->xfer_lock);
+
+	if (priv->tx_arm == r)
+		return;
+	if (priv->tx_arm >= 0)
+		clr = IMX_MU_xCR_TIEn(type, priv->tx_arm);
+	if (r >= 0)
+		set = IMX_MU_xCR_TIEn(type, r);
+	priv->tx_arm = r;
+	imx_mu_xcr_move(priv, cp, IMX_MU_TCR, set, clr);
+}
+
+/*
+ * Write every word whose transmit register is empty. Then arm the TX
+ * interrupt for the register that is to take the next word or, once every
+ * word has been written, for the register that holds the last one. If that
+ * register is already empty, the interrupt fires at once.
+ *
+ * Called with xfer_lock held, on tx_cpu.
+ */
+static void imx_mu_xfer_tx_pump(struct imx_mu_priv *priv,
+				struct imx_mu_con_priv *cp)
+{
+	u32 type = priv->dcfg->type;
+	u32 tsr, r;
+
+	lockdep_assert_held(&priv->xfer_lock);
+
+	if (!priv->tx_busy)
+		return;
+
+	tsr = imx_mu_read(priv, priv->dcfg->xSR[IMX_MU_TSR]);
+	while (priv->tx_idx < priv->tx_size) {
+		r = priv->tx_idx % priv->num_tr;
+		if (!(tsr & IMX_MU_xSR_TEn(type, r))) {
+			tsr = imx_mu_read(priv, priv->dcfg->xSR[IMX_MU_TSR]);
+			if (!(tsr & IMX_MU_xSR_TEn(type, r)))
+				break;
+		}
+		imx_mu_write(priv, priv->tx_msg[priv->tx_idx],
+			     priv->dcfg->xTR + r * 4);
+		priv->tx_idx++;
+		/* The register just written is no longer empty */
+		tsr &= ~IMX_MU_xSR_TEn(type, r);
+	}
+
+	if (priv->tx_idx < priv->tx_size)
+		r = priv->tx_idx % priv->num_tr;
+	else
+		r = (priv->tx_size - 1) % priv->num_tr;
+
+	imx_mu_xfer_tx_arm(priv, cp, r);
+}
+
+static void imx_mu_xfer_tx_work(struct work_struct *work)
+{
+	struct imx_mu_priv *priv = container_of(work, struct imx_mu_priv, tx_work);
+	struct imx_mu_con_priv *cp = &priv->con_priv[IMX_MU_TYPE_TX];
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->xfer_lock, flags);
+	/*
+	 * Only possible if tx_cpu went offline while a message was in the
+	 * middle: the work then runs elsewhere. The ELE will reject the
+	 * message, but it must still be finished, or what was written so far
+	 * stays in the MU and is taken as the start of the next message.
+	 */
+	if (priv->tx_busy && raw_smp_processor_id() != priv->tx_cpu)
+		dev_warn(priv->dev,
+			 "MU TX of message 0x%08x moved off CPU%d, remote side may reject it\n",
+			 priv->tx_msg[0], priv->tx_cpu);
+	imx_mu_xfer_tx_pump(priv, cp);
+	spin_unlock_irqrestore(&priv->xfer_lock, flags);
+}
+
+static int imx_mu_xfer_tx(struct imx_mu_priv *priv, struct imx_mu_con_priv *cp,
+			  void *data)
+{
+	u32 size = ((struct imx_s4_rpc_msg *)data)->size;
+	unsigned long flags;
+
+	if (cp->type != IMX_MU_TYPE_TX) {
+		dev_warn_ratelimited(priv->dev, "Send data on wrong channel type: %d\n", cp->type);
+		return -EINVAL;
+	}
+
+	/* hdr.size is in u32 words */
+	if (!size || size > sizeof(struct imx_s4_rpc_msg_max) / 4) {
+		dev_err(priv->dev, "Invalid message size on TX: %u words\n", size);
+		return -EINVAL;
+	}
+
+	spin_lock_irqsave(&priv->xfer_lock, flags);
+	if (priv->tx_busy) {
+		/* Cannot happen: the mailbox core sends one message at a time */
+		spin_unlock_irqrestore(&priv->xfer_lock, flags);
+		return -EBUSY;
+	}
+
+	memcpy(priv->tx_msg, data, size * 4);
+	priv->tx_size = size;
+	priv->tx_idx = 0;
+	priv->tx_busy = true;
+	priv->tx_start = jiffies;
+	/* The mailbox core calls us under a spinlock, so this is stable */
+	priv->tx_cpu = smp_processor_id();
+	imx_mu_xfer_tx_pump(priv, cp);
+	spin_unlock_irqrestore(&priv->xfer_lock, flags);
+
+	return 0;
+}
+
+static irqreturn_t imx_mu_xfer_tx_isr(struct imx_mu_priv *priv,
+				      struct imx_mu_con_priv *cp)
+{
+	u32 type = priv->dcfg->type;
+	bool done = false, queue = false;
+	unsigned int ms = 0;
+	unsigned long flags;
+	u32 tsr, tcr, hdr = 0;
+
+	spin_lock_irqsave(&priv->xfer_lock, flags);
+	if (!priv->tx_busy || priv->tx_arm < 0)
+		goto none;
+
+	tcr = imx_mu_read(priv, priv->dcfg->xCR[IMX_MU_TCR]);
+	tsr = imx_mu_read(priv, priv->dcfg->xSR[IMX_MU_TSR]);
+	if (!(tsr & IMX_MU_xSR_TEn(type, priv->tx_arm)) ||
+	    !(tcr & IMX_MU_xCR_TIEn(type, priv->tx_arm)))
+		goto none;
+
+	/* Level triggered: turn it off before leaving the handler */
+	imx_mu_xfer_tx_arm(priv, cp, -1);
+
+	if (priv->tx_idx == priv->tx_size) {
+		/* The ELE has read the register that holds the last word */
+		priv->tx_busy = false;
+		done = true;
+		hdr = priv->tx_msg[0];
+		ms = jiffies_to_msecs(jiffies - priv->tx_start);
+	} else if (raw_smp_processor_id() == priv->tx_cpu) {
+		imx_mu_xfer_tx_pump(priv, cp);
+	} else {
+		queue = true;
+	}
+	spin_unlock_irqrestore(&priv->xfer_lock, flags);
+
+	if (queue)
+		queue_work_on(priv->tx_cpu, system_highpri_wq, &priv->tx_work);
+
+	if (done) {
+		if (ms >= IMX_MU_XFER_SLOW_MS)
+			dev_info_ratelimited(priv->dev,
+					     "MU TX of message 0x%08x took %u ms, remote side busy\n",
+					     hdr, ms);
+		/* Not under xfer_lock: this can send the next message */
+		mbox_chan_txdone(cp->chan, 0);
+	}
+
+	if (priv->suspend)
+		pm_system_irq_wakeup(priv->irq[0]);
+
+	return IRQ_HANDLED;
+
+none:
+	spin_unlock_irqrestore(&priv->xfer_lock, flags);
+	return IRQ_NONE;
+}
+
+/* Move the RX interrupt to receive register @r. */
+static void imx_mu_xfer_rx_arm(struct imx_mu_priv *priv,
+			       struct imx_mu_con_priv *cp, int r)
+{
+	u32 type = priv->dcfg->type;
+	u32 clr = 0;
+
+	if (priv->rx_arm == r)
+		return;
+	if (priv->rx_arm >= 0)
+		clr = IMX_MU_xCR_RIEn(type, priv->rx_arm);
+	priv->rx_arm = r;
+	imx_mu_xcr_move(priv, cp, IMX_MU_RCR, IMX_MU_xCR_RIEn(type, r), clr);
+}
+
+static irqreturn_t imx_mu_xfer_rx_isr(struct imx_mu_priv *priv,
+				      struct imx_mu_con_priv *cp)
+{
+	u32 type = priv->dcfg->type;
+	u32 *data = priv->msg;
+	u32 rsr, rcr, size, r;
+	unsigned int ms;
+
+	if (priv->rx_arm < 0)
+		return IRQ_NONE;
+
+	rcr = imx_mu_read(priv, priv->dcfg->xCR[IMX_MU_RCR]);
+	rsr = imx_mu_read(priv, priv->dcfg->xSR[IMX_MU_RSR]);
+	if (!(rsr & IMX_MU_xSR_RFn(type, priv->rx_arm)) ||
+	    !(rcr & IMX_MU_xCR_RIEn(type, priv->rx_arm)))
+		return IRQ_NONE;
+
+	if (!priv->rx_size) {
+		/* A new message: its header is in RR0 */
+		data[0] = imx_mu_read(priv, priv->dcfg->xRR);
+		size = ((struct imx_s4_rpc_msg *)data)->size;
+		/*
+		 * The size field is 8 bits and the buffer takes 255 words,
+		 * so only a zero size is invalid. Deliver the header alone.
+		 */
+		priv->rx_size = max(size, 1U);
+		priv->rx_idx = 1;
+		priv->rx_start = jiffies;
+		rsr &= ~IMX_MU_xSR_RFn(type, 0);
+	}
+
+	while (priv->rx_idx < priv->rx_size) {
+		r = priv->rx_idx % priv->num_rr;
+		if (!(rsr & IMX_MU_xSR_RFn(type, r))) {
+			rsr = imx_mu_read(priv, priv->dcfg->xSR[IMX_MU_RSR]);
+			if (!(rsr & IMX_MU_xSR_RFn(type, r)))
+				break;
+		}
+		data[priv->rx_idx++] = imx_mu_read(priv, priv->dcfg->xRR + r * 4);
+		rsr &= ~IMX_MU_xSR_RFn(type, r);
+	}
+
+	if (priv->rx_idx < priv->rx_size) {
+		/* Wait for the register that is to hold the next word */
+		imx_mu_xfer_rx_arm(priv, cp, priv->rx_idx % priv->num_rr);
+		goto out;
+	}
+
+	ms = jiffies_to_msecs(jiffies - priv->rx_start);
+	priv->rx_size = 0;
+	/* Back to waiting for the header of the next message */
+	imx_mu_xfer_rx_arm(priv, cp, 0);
+
+	if (ms >= IMX_MU_XFER_SLOW_MS)
+		dev_info_ratelimited(priv->dev,
+				     "MU RX of message 0x%08x took %u ms, remote side busy\n",
+				     data[0], ms);
+	mbox_chan_received_data(cp->chan, priv->msg);
+
+out:
+	if (priv->suspend)
+		pm_system_irq_wakeup(priv->irq[0]);
+
+	return IRQ_HANDLED;
 }
 
 static int imx_mu_cm0p_tx(struct imx_mu_priv *priv,
@@ -624,6 +985,13 @@ static irqreturn_t imx_mu_isr(int irq, void *p)
 	struct imx_mu_con_priv *cp = chan->con_priv;
 	u32 val, ctrl;
 
+	if (priv->dcfg->irq_xfer) {
+		if (cp->type == IMX_MU_TYPE_TX)
+			return imx_mu_xfer_tx_isr(priv, cp);
+		if (cp->type == IMX_MU_TYPE_RX)
+			return imx_mu_xfer_rx_isr(priv, cp);
+	}
+
 	switch (cp->type) {
 	case IMX_MU_TYPE_TX:
 		ctrl = imx_mu_read(priv, priv->dcfg->xCR[IMX_MU_TCR]);
@@ -700,6 +1068,20 @@ static int imx_mu_startup(struct mbox_chan *chan)
 		return 0;
 	}
 
+	if (priv->dcfg->irq_xfer) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&priv->xfer_lock, flags);
+		if (cp->type == IMX_MU_TYPE_TX) {
+			priv->tx_busy = false;
+			priv->tx_arm = -1;
+		} else if (cp->type == IMX_MU_TYPE_RX) {
+			priv->rx_size = 0;
+			priv->rx_arm = -1;
+		}
+		spin_unlock_irqrestore(&priv->xfer_lock, flags);
+	}
+
 	/* IPC MU should be with IRQF_NO_SUSPEND set */
 	if (!priv->dev->pm_domain)
 		irq_flag |= IRQF_NO_SUSPEND;
@@ -716,6 +1098,9 @@ static int imx_mu_startup(struct mbox_chan *chan)
 	cp->shutdown = false;
 	switch (cp->type) {
 	case IMX_MU_TYPE_RX:
+		/* The header of each message arrives in RR0 */
+		if (priv->dcfg->irq_xfer)
+			priv->rx_arm = cp->idx;
 		imx_mu_xcr_rmw(priv, IMX_MU_RCR, IMX_MU_xCR_RIEn(priv->dcfg->type, cp->idx), 0);
 		break;
 	case IMX_MU_TYPE_RXDB:
@@ -748,9 +1133,27 @@ static void imx_mu_shutdown(struct mbox_chan *chan)
 
 	switch (cp->type) {
 	case IMX_MU_TYPE_TX:
+		if (priv->dcfg->irq_xfer) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&priv->xfer_lock, flags);
+			if (priv->tx_busy)
+				dev_warn(priv->dev,
+					 "MU TX shut down at word %u of %u of message 0x%08x\n",
+					 priv->tx_idx, priv->tx_size, priv->tx_msg[0]);
+			priv->tx_busy = false;
+			priv->tx_arm = -1;
+			spin_unlock_irqrestore(&priv->xfer_lock, flags);
+			imx_mu_xcr_clr_shut(priv, cp, IMX_MU_TCR, imx_mu_xfer_tie_mask(priv));
+			break;
+		}
 		imx_mu_xcr_clr_shut(priv, cp, IMX_MU_TCR, IMX_MU_xCR_TIEn(priv->dcfg->type, cp->idx));
 		break;
 	case IMX_MU_TYPE_RX:
+		if (priv->dcfg->irq_xfer) {
+			imx_mu_xcr_clr_shut(priv, cp, IMX_MU_RCR, imx_mu_xfer_rie_mask(priv));
+			break;
+		}
 		imx_mu_xcr_clr_shut(priv, cp, IMX_MU_RCR, IMX_MU_xCR_RIEn(priv->dcfg->type, cp->idx));
 		break;
 	case IMX_MU_TYPE_RXDB:
@@ -768,6 +1171,8 @@ static void imx_mu_shutdown(struct mbox_chan *chan)
 	}
 
 	free_irq(priv->irq[cp->type], chan);
+	if (priv->dcfg->irq_xfer && cp->type == IMX_MU_TYPE_TX)
+		cancel_work_sync(&priv->tx_work);
 	pm_runtime_put_sync(priv->dev);
 }
 
@@ -1067,6 +1472,18 @@ static int imx_mu_probe(struct platform_device *pdev)
 	if (!priv->msg)
 		return -ENOMEM;
 
+	if (dcfg->irq_xfer) {
+		/* irq_xfer is only set on S4 type MUs */
+		priv->tx_msg = devm_kzalloc(dev, sizeof(struct imx_s4_rpc_msg_max),
+					    GFP_KERNEL);
+		if (!priv->tx_msg)
+			return -ENOMEM;
+		spin_lock_init(&priv->xfer_lock);
+		INIT_WORK(&priv->tx_work, imx_mu_xfer_tx_work);
+		priv->tx_arm = -1;
+		priv->rx_arm = -1;
+	}
+
 	priv->clk = devm_clk_get(dev, NULL);
 	if (IS_ERR(priv->clk)) {
 		if (PTR_ERR(priv->clk) != -ENOENT)
@@ -1168,36 +1585,36 @@ static const struct imx_mu_dcfg imx_mu_cfg_imx8ulp = {
 };
 
 static const struct imx_mu_dcfg imx_mu_cfg_imx8ulp_s4 = {
-	.tx	= imx_mu_specific_tx,
-	.rx	= imx_mu_specific_rx,
+	.tx	= imx_mu_xfer_tx,
 	.init	= imx_mu_init_specific,
 	.type	= IMX_MU_V2 | IMX_MU_V2_S4,
 	.xTR	= 0x200,
 	.xRR	= 0x280,
 	.xSR	= {0xC, 0x118, 0x124, 0x12C},
 	.xCR	= {0x8, 0x110, 0x114, 0x120, 0x128},
+	.irq_xfer = true,
 };
 
 static const struct imx_mu_dcfg imx_mu_cfg_imx93_s4 = {
-	.tx	= imx_mu_specific_tx,
-	.rx	= imx_mu_specific_rx,
+	.tx	= imx_mu_xfer_tx,
 	.init	= imx_mu_init_specific,
 	.type	= IMX_MU_V2 | IMX_MU_V2_S4 | IMX_MU_V2_IRQ,
 	.xTR	= 0x200,
 	.xRR	= 0x280,
 	.xSR	= {0xC, 0x118, 0x124, 0x12C},
 	.xCR	= {0x8, 0x110, 0x114, 0x120, 0x128},
+	.irq_xfer = true,
 };
 
 static const struct imx_mu_dcfg imx_mu_cfg_imx94_ele = {
-	.tx	= imx_mu_specific_tx,
-	.rx	= imx_mu_specific_rx,
+	.tx	= imx_mu_xfer_tx,
 	.init	= imx_mu_init_specific,
 	.type	= IMX_MU_V2 | IMX_MU_V2_S4 | IMX_MU_IMX94_ELE,
 	.xTR	= 0x200,
 	.xRR	= 0x280,
 	.xSR	= {0xC, 0x118, 0x124, 0x12C},
 	.xCR	= {0x8, 0x110, 0x114, 0x120, 0x128},
+	.irq_xfer = true,
 };
 
 static const struct imx_mu_dcfg imx_mu_cfg_imx94_v2x = {
