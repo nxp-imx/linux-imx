@@ -196,12 +196,22 @@ int ele_msg_rcv(struct se_if_device_ctx *dev_ctx,
 	return err;
 }
 
+/*
+ * Callback called by the mailbox core once the MU has sent a message. Frees
+ * the copy that ele_msg_send() handed over. Atomic context.
+ */
+void se_if_tx_done(struct mbox_client *mbox_cl, void *msg, int r)
+{
+	kfree(msg);
+}
+
 int ele_msg_send(struct se_if_device_ctx *dev_ctx,
 		 void *tx_msg,
 		 int tx_msg_sz)
 {
 	struct se_if_priv *priv = dev_ctx->priv;
 	struct se_msg_hdr *header;
+	void *mbox_msg;
 	int err;
 
 	header = tx_msg;
@@ -219,8 +229,23 @@ int ele_msg_send(struct se_if_device_ctx *dev_ctx,
 		return -EINVAL;
 	}
 
-	err = mbox_send_message(priv->tx_chan, tx_msg);
+	/*
+	 * The MU writes a message as fast as the ELE reads it, and the ELE
+	 * serves one MU at a time, so a message can take minutes to go out
+	 * while the ELE runs a long command for another MU. Until it has, the
+	 * mailbox core keeps the pointer it was given, either as the message
+	 * being sent or queued behind it. Hand it a copy that
+	 * se_if_tx_done() frees once the MU is done with it, so that the
+	 * caller's buffer can be freed on return, including when the caller
+	 * stops waiting for the response.
+	 */
+	mbox_msg = kmemdup(tx_msg, tx_msg_sz, GFP_KERNEL);
+	if (!mbox_msg)
+		return -ENOMEM;
+
+	err = mbox_send_message(priv->tx_chan, mbox_msg);
 	if (err < 0) {
+		kfree(mbox_msg);
 		dev_err(priv->dev,
 			"%s: Error: mbox_send_message failure.",
 			dev_ctx->devname);

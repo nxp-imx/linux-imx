@@ -26,6 +26,7 @@ int ele_msg_send_rcv(struct se_if_device_ctx *dev_ctx,
 		     void *rx_msg,
 		     int exp_rx_msg_sz);
 void se_if_rx_callback(struct mbox_client *mbox_cl, void *msg);
+void se_if_tx_done(struct mbox_client *mbox_cl, void *msg, int r);
 int se_val_rsp_hdr_n_status(struct se_if_priv *priv,
 			    struct se_api_msg *msg,
 			    uint8_t msg_id,
