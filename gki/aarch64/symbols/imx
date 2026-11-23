@@ -1686,6 +1686,7 @@
   mutex_is_locked
   mutex_lock
   mutex_lock_interruptible
+  mutex_lock_killable
   mutex_trylock
   mutex_unlock
   napi_alloc_skb
@@ -3222,6 +3223,7 @@
   wait_for_completion
   wait_for_completion_interruptible
   wait_for_completion_interruptible_timeout
+  wait_for_completion_killable_timeout
   wait_for_completion_timeout
   wait_woken
   __wake_up
