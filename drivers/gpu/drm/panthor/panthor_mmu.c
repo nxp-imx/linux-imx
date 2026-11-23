@@ -1774,18 +1774,9 @@ PANTHOR_IRQ_HANDLER(mmu, MMU, panthor_mmu_irq_handler);
  */
 void panthor_mmu_suspend(struct panthor_device *ptdev)
 {
-	struct panthor_vm *vm;
-
-	/* Stop VM_BIND queues so no new AS operation races with MMU suspend. */
-	mutex_lock(&ptdev->mmu->vm.lock);
-	ptdev->mmu->vm.reset_in_progress = true;
-	list_for_each_entry(vm, &ptdev->mmu->vm.list, node)
-		panthor_vm_stop(vm);
-	mutex_unlock(&ptdev->mmu->vm.lock);
-
 	mutex_lock(&ptdev->mmu->as.slots_lock);
 	for (u32 i = 0; i < ARRAY_SIZE(ptdev->mmu->as.slots); i++) {
-		vm = ptdev->mmu->as.slots[i].vm;
+		struct panthor_vm *vm = ptdev->mmu->as.slots[i].vm;
 
 		if (vm) {
 			drm_WARN_ON(&ptdev->base, panthor_mmu_as_disable(ptdev, i));
@@ -1808,20 +1799,12 @@ void panthor_mmu_suspend(struct panthor_device *ptdev)
  */
 void panthor_mmu_resume(struct panthor_device *ptdev)
 {
-	struct panthor_vm *vm;
-
 	mutex_lock(&ptdev->mmu->as.slots_lock);
 	ptdev->mmu->as.alloc_mask = 0;
 	ptdev->mmu->as.faulty_mask = 0;
 	mutex_unlock(&ptdev->mmu->as.slots_lock);
 
 	panthor_mmu_irq_resume(&ptdev->mmu->irq, panthor_mmu_fault_mask(ptdev, ~0));
-
-	mutex_lock(&ptdev->mmu->vm.lock);
-	list_for_each_entry(vm, &ptdev->mmu->vm.list, node)
-		panthor_vm_start(vm);
-	ptdev->mmu->vm.reset_in_progress = false;
-	mutex_unlock(&ptdev->mmu->vm.lock);
 }
 
 /**
