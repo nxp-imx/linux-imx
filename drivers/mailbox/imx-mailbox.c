@@ -22,6 +22,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/suspend.h>
 #include <linux/slab.h>
+#include <linux/smp.h>
 #include <linux/workqueue.h>
 
 #include "mailbox.h"
@@ -114,7 +115,7 @@ struct imx_mu_priv {
 	 * shutdown while that interrupt is masked.
 	 */
 	spinlock_t		xfer_lock;
-	struct work_struct	tx_work;	/* Writes words on tx_cpu */
+	call_single_data_t	tx_csd;		/* Runs the pump on tx_cpu */
 	u32			*tx_msg;	/* Driver copy of the message */
 	u32			tx_size;	/* Words in tx_msg */
 	u32			tx_idx;		/* Next word to write */
@@ -508,7 +509,9 @@ static int imx_mu_specific_rx(struct imx_mu_priv *priv, struct imx_mu_con_priv *
  * The ELE checks that all words of a message come from the same bus master,
  * and on i.MX9 each Cortex-A core is a separate one. So every word is written
  * on tx_cpu, the CPU that started the message: from the TX interrupt when it
- * runs there, otherwise from tx_work queued on that CPU.
+ * runs there, otherwise from an IPI sent to that CPU. A work item cannot be
+ * used for this: queue_work_on() runs a work item that is still executing
+ * on the CPU it is executing on, not on the CPU asked for.
  *
  * The message is copied to tx_msg when it is taken, and TX done is reported
  * once the ELE has read the register that holds the last word.
@@ -597,25 +600,52 @@ static void imx_mu_xfer_tx_pump(struct imx_mu_priv *priv,
 	imx_mu_xfer_tx_arm(priv, cp, r);
 }
 
-static void imx_mu_xfer_tx_work(struct work_struct *work)
+/*
+ * IPI handler, hard interrupt context on the CPU the IPI was sent to.
+ *
+ * An IPI sent for an earlier message can still be in flight when the next
+ * message is taken on another CPU. If this is not tx_cpu, write nothing:
+ * re-arm the TX interrupt instead, so that its handler sends a new IPI to
+ * the right CPU.
+ */
+static void imx_mu_xfer_tx_ipi(void *data)
 {
-	struct imx_mu_priv *priv = container_of(work, struct imx_mu_priv, tx_work);
+	struct imx_mu_priv *priv = data;
 	struct imx_mu_con_priv *cp = &priv->con_priv[IMX_MU_TYPE_TX];
 	unsigned long flags;
 
 	spin_lock_irqsave(&priv->xfer_lock, flags);
-	/*
-	 * Only possible if tx_cpu went offline while a message was in the
-	 * middle: the work then runs elsewhere. The ELE will reject the
-	 * message, but it must still be finished, or what was written so far
-	 * stays in the MU and is taken as the start of the next message.
-	 */
-	if (priv->tx_busy && raw_smp_processor_id() != priv->tx_cpu)
-		dev_warn(priv->dev,
-			 "MU TX of message 0x%08x moved off CPU%d, remote side may reject it\n",
-			 priv->tx_msg[0], priv->tx_cpu);
-	imx_mu_xfer_tx_pump(priv, cp);
+	if (priv->tx_busy && priv->tx_idx < priv->tx_size) {
+		if (smp_processor_id() == priv->tx_cpu)
+			imx_mu_xfer_tx_pump(priv, cp);
+		else
+			imx_mu_xfer_tx_arm(priv, cp, priv->tx_idx % priv->num_tr);
+	}
 	spin_unlock_irqrestore(&priv->xfer_lock, flags);
+}
+
+/* Called with xfer_lock held, from the TX interrupt, not on tx_cpu. */
+static void imx_mu_xfer_tx_kick(struct imx_mu_priv *priv,
+				struct imx_mu_con_priv *cp)
+{
+	int ret;
+
+	ret = smp_call_function_single_async(priv->tx_cpu, &priv->tx_csd);
+	if (!ret || ret == -EBUSY)
+		/* -EBUSY: the IPI in flight re-arms or writes when it runs */
+		return;
+
+	/*
+	 * tx_cpu has gone offline in the middle of a message. The ELE will
+	 * reject the message, but it must still be finished, or what was
+	 * written so far stays in the MU and is taken as the start of the
+	 * next message.
+	 */
+	dev_warn(priv->dev,
+		 "MU TX of message 0x%08x moved off CPU%d, remote side may reject it\n",
+		 priv->tx_msg[0], priv->tx_cpu);
+	priv->tx_cpu = smp_processor_id();
+	imx_mu_xfer_tx_pump(priv, cp);
 }
 
 static int imx_mu_xfer_tx(struct imx_mu_priv *priv, struct imx_mu_con_priv *cp,
@@ -659,7 +689,7 @@ static irqreturn_t imx_mu_xfer_tx_isr(struct imx_mu_priv *priv,
 				      struct imx_mu_con_priv *cp)
 {
 	u32 type = priv->dcfg->type;
-	bool done = false, queue = false;
+	bool done = false;
 	unsigned int ms = 0;
 	unsigned long flags;
 	u32 tsr, tcr, hdr = 0;
@@ -683,15 +713,12 @@ static irqreturn_t imx_mu_xfer_tx_isr(struct imx_mu_priv *priv,
 		done = true;
 		hdr = priv->tx_msg[0];
 		ms = jiffies_to_msecs(jiffies - priv->tx_start);
-	} else if (raw_smp_processor_id() == priv->tx_cpu) {
+	} else if (smp_processor_id() == priv->tx_cpu) {
 		imx_mu_xfer_tx_pump(priv, cp);
 	} else {
-		queue = true;
+		imx_mu_xfer_tx_kick(priv, cp);
 	}
 	spin_unlock_irqrestore(&priv->xfer_lock, flags);
-
-	if (queue)
-		queue_work_on(priv->tx_cpu, system_highpri_wq, &priv->tx_work);
 
 	if (done) {
 		if (ms >= IMX_MU_XFER_SLOW_MS)
@@ -1171,8 +1198,7 @@ static void imx_mu_shutdown(struct mbox_chan *chan)
 	}
 
 	free_irq(priv->irq[cp->type], chan);
-	if (priv->dcfg->irq_xfer && cp->type == IMX_MU_TYPE_TX)
-		cancel_work_sync(&priv->tx_work);
+	/* An IPI still in flight finds tx_busy clear and does nothing */
 	pm_runtime_put_sync(priv->dev);
 }
 
@@ -1479,7 +1505,7 @@ static int imx_mu_probe(struct platform_device *pdev)
 		if (!priv->tx_msg)
 			return -ENOMEM;
 		spin_lock_init(&priv->xfer_lock);
-		INIT_WORK(&priv->tx_work, imx_mu_xfer_tx_work);
+		INIT_CSD(&priv->tx_csd, imx_mu_xfer_tx_ipi, priv);
 		priv->tx_arm = -1;
 		priv->rx_arm = -1;
 	}
