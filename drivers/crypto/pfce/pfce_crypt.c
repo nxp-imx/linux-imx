@@ -61,13 +61,8 @@
  */
 #define PFCE_MAX_BUFFER_SIZE	(16 * 1024)
 
-/*
- * Largest associated data staged for one GCM request. Staged through a
- * per-slot buffer, so this is a straight cost in memory across the ring;
- * requests above it are run on the software fallback. A page is far above what
- * the usual users of GCM attach.
- */
-#define PFCE_MAX_AAD_SIZE	4096
+/* Only GCM associated data length firmware supports; others use the fallback. */
+#define PFCE_GCM_AAD_SIZE	16
 
 /*
  * Depth of the software request ring. Deep enough to absorb a burst from a
@@ -96,6 +91,12 @@
  * named to the engine directly.
  */
 #define PFCE_4G_BOUNDARY	0x100000000ULL
+
+/*
+ * Alignment required to hand a buffer to the engine directly; others are
+ * bounced. Conservative until firmware documents its requirement.
+ */
+#define PFCE_DMA_ALIGN		AES_BLOCK_SIZE
 
 /*
  * Credit cap to use when firmware does not report a usable FIFO depth.
@@ -143,7 +144,7 @@ enum pfce_fb_reason {
 	PFCE_FB_UNALIGNED,	/* not a whole number of AES blocks */
 	PFCE_FB_TOO_BIG,	/* larger than one descriptor can describe */
 	PFCE_FB_STOPPED,	/* engine stopped while the system suspends */
-	PFCE_FB_LAYOUT,		/* buffer layout the descriptor cannot name */
+	PFCE_FB_AAD,		/* GCM associated data length not supported */
 	PFCE_FB_REASONS
 };
 
@@ -152,7 +153,7 @@ static const char * const pfce_fb_reason_name[PFCE_FB_REASONS] = {
 	[PFCE_FB_UNALIGNED]	= "unaligned",
 	[PFCE_FB_TOO_BIG]	= "too_big",
 	[PFCE_FB_STOPPED]	= "stopped",
-	[PFCE_FB_LAYOUT]	= "layout",
+	[PFCE_FB_AAD]		= "aad",
 };
 
 /* State of a software ring slot. */
@@ -172,12 +173,12 @@ enum pfce_sr_state {
  * @key_token: token bound to @key_slot, presented alongside it
  * @req_id: identifier firmware gave this request when it was pushed
  * @cryptlen: payload length handed to the engine
- * @src_sg: scatterlist the payload was taken from
- * @dst_sg: scatterlist the result belongs in
+ * @src_sg: scatterlist starting at the first input payload byte
+ * @dst_sg: scatterlist starting at the first output payload byte
  * @src_dma: DMA address of the input buffer
  * @dst_dma: DMA address of the output buffer
- * @src_nents: segment count returned when mapping the input
- * @dst_nents: segment count returned when mapping the output
+ * @src_nents: entry count passed to dma_map_sg() for the input
+ * @dst_nents: entry count passed to dma_map_sg() for the output
  * @inplace: true when the request encrypts in place, so one mapping covers
  *	     both directions and only one unmap is owed
  * @bounced: true when the payload was copied through the bounce buffers
@@ -209,10 +210,8 @@ enum pfce_sr_state {
  *
  * @cryptlen is held here rather than read back from @req, so the consumer and
  * the reaper do not each have to know which request type they are looking at
- * to find the length. @src_sg and @dst_sg are held for the same reason: a GCM
- * request describes its payload as an entry inside a scatterlist that also
- * carries the associated data and the tag, so the entry cannot be recovered
- * from the request without knowing its type.
+ * to find the length. @src_sg and @dst_sg are held for the same reason: for a
+ * GCM request they point past the associated data.
  */
 struct pfce_sw_req {
 	void *req;
@@ -273,6 +272,8 @@ struct pfce_sw_req {
  *	source or destination mapped to more than one DMA segment
  * @bounce_addr: requests copied through the bounce buffers because a single
  *	segment lies beyond the engine's 4 GB reach
+ * @bounce_align: requests copied through the bounce buffers because a single
+ *	segment is not PFCE_DMA_ALIGN aligned
  * @bounce_bytes: payload bytes copied into the bounce buffers
  * @push_rt: successful round-trips per bucket, bucketed by pfce_lat_bucket()
  * @exit_wait_irq: consumer exits that left a flagged request in flight
@@ -287,9 +288,9 @@ struct pfce_sw_req {
  * @stall_warned: a stalled exit has already been reported
  *
  * @fallback says how much of the traffic the engine never saw, and the
- * breakdown says whether that is worth acting on: "unaligned" and "too_big"
- * are properties of what the caller submits, while "no_key" points at the
- * eight key slots and "stopped" only moves across a suspend.
+ * breakdown says whether that is worth acting on: "unaligned", "too_big"
+ * and "aad" are properties of what the caller submits, while "no_key" points
+ * at the eight key slots and "stopped" only moves across a suspend.
  *
  * @push_rt is what says whether the transport is worth attention. Measured on
  * dm-crypt at a 4 KB sector, the round-trip is around 11 us and the pushes
@@ -321,11 +322,11 @@ struct pfce_sw_req {
  * is not silent. @stall_warned is what makes it one-shot, and is cleared
  * when the counters are reset so a later run can report again.
  *
- * @direct, @bounce_frag and @bounce_addr together count every request that
- * pfce_map_request() mapped successfully, so their ratio says how much of the
- * traffic pays for a CPU copy in and, for a cipher, another one out. A request
- * whose dma_map_sg() fails is not counted. A payload that spans pages, such
- * as tcrypt above 4 KB, shows up as @bounce_frag.
+ * @direct, @bounce_frag, @bounce_addr and @bounce_align together count every
+ * request that pfce_map_request() mapped successfully, so their ratio says how
+ * much of the traffic pays for a CPU copy in and, for a cipher, another one
+ * out. A request whose dma_map_sg() fails is not counted. A payload that spans
+ * pages, such as tcrypt above 4 KB, shows up as @bounce_frag.
  *
  * Everything except @enospc, @slot_busy and the mapping counters is only ever
  * touched by the consumer, which is single-threaded, so those need no
@@ -349,6 +350,7 @@ struct pfce_stats {
 	atomic64_t direct;
 	atomic64_t bounce_frag;
 	atomic64_t bounce_addr;
+	atomic64_t bounce_align;
 	atomic64_t bounce_bytes;
 };
 
@@ -573,6 +575,8 @@ struct pfce_cipher_req_ctx {
  * @use_fallback: true when this request must not be offloaded
  * @fb_reason: why it must not, valid only when @use_fallback is set
  * @encrypt: direction of the request
+ * @src_ffwd: scatterwalk_ffwd() storage for the source payload
+ * @dst_ffwd: scatterwalk_ffwd() storage for the destination payload
  * @fallback_req: request used when running on the fallback
  *
  * Separate from the skcipher context because the fallback request at the end
@@ -585,6 +589,8 @@ struct pfce_aead_req_ctx {
 	bool use_fallback;
 	enum pfce_fb_reason fb_reason;
 	bool encrypt;
+	struct scatterlist src_ffwd[2];
+	struct scatterlist dst_ffwd[2];
 	struct aead_request fallback_req;
 };
 
@@ -1062,20 +1068,35 @@ static bool pfce_addressable(dma_addr_t addr, u32 len)
 	return (u64)addr + len <= PFCE_4G_BOUNDARY;
 }
 
+static bool pfce_dma_aligned(dma_addr_t addr)
+{
+	return IS_ALIGNED(addr, PFCE_DMA_ALIGN);
+}
+
 /*
  * Describe the payload to the engine. The buffers come from the slot rather
  * than from the request, so one implementation serves both request types.
  *
- * A GCM request is offered to this only once its payload has been checked to
- * start at the front of a scatterlist of its own, so the mapping below still
- * describes exactly the bytes the descriptor names.
+ * Only the entries covering @cryptlen are mapped, so a GCM tag following the
+ * payload is not counted as a fragment. The payload may share a cache line
+ * with the AAD or tag; that is safe because the driver stages them before
+ * mapping and writes the encrypt tag only after unmapping.
  */
 static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 {
 	struct scatterlist *src = sr->src_sg;
 	struct scatterlist *dst = sr->dst_sg;
 	u32 len = sr->cryptlen;
+	int src_cnt, dst_cnt;
 	int src_nents, dst_nents;
+
+	src_cnt = sg_nents_for_len(src, len);
+	if (src_cnt < 0)
+		return src_cnt;
+
+	dst_cnt = src == dst ? src_cnt : sg_nents_for_len(dst, len);
+	if (dst_cnt < 0)
+		return dst_cnt;
 
 	/*
 	 * An in-place request hands the same scatterlist in as both source and
@@ -1087,32 +1108,35 @@ static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 	sr->inplace = src == dst;
 
 	if (sr->inplace) {
-		src_nents = dma_map_sg(pfce->dev, src, sg_nents(src),
+		src_nents = dma_map_sg(pfce->dev, src, src_cnt,
 				       DMA_BIDIRECTIONAL);
 		if (!src_nents)
 			return -ENOMEM;
 
 		dst_nents = src_nents;
 	} else {
-		src_nents = dma_map_sg(pfce->dev, src, sg_nents(src),
+		src_nents = dma_map_sg(pfce->dev, src, src_cnt,
 				       DMA_TO_DEVICE);
 		if (!src_nents)
 			return -ENOMEM;
 
-		dst_nents = dma_map_sg(pfce->dev, dst, sg_nents(dst),
+		dst_nents = dma_map_sg(pfce->dev, dst, dst_cnt,
 				       DMA_FROM_DEVICE);
 		if (!dst_nents) {
-			dma_unmap_sg(pfce->dev, src, src_nents,
+			dma_unmap_sg(pfce->dev, src, src_cnt,
 				     DMA_TO_DEVICE);
 			return -ENOMEM;
 		}
 	}
 
 	if (src_nents == 1 && dst_nents == 1 &&
+	    sg_dma_len(src) >= len && sg_dma_len(dst) >= len &&
 	    pfce_addressable(sg_dma_address(src), len) &&
-	    pfce_addressable(sg_dma_address(dst), len)) {
-		sr->src_nents = src_nents;
-		sr->dst_nents = dst_nents;
+	    pfce_addressable(sg_dma_address(dst), len) &&
+	    pfce_dma_aligned(sg_dma_address(src)) &&
+	    pfce_dma_aligned(sg_dma_address(dst))) {
+		sr->src_nents = src_cnt;
+		sr->dst_nents = dst_cnt;
 		sr->src_dma = sg_dma_address(src);
 		sr->dst_dma = sg_dma_address(dst);
 
@@ -1123,20 +1147,22 @@ static int pfce_map_request(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 
 	if (src_nents > 1 || dst_nents > 1)
 		atomic64_inc(&pfce->stats.bounce_frag);
-	else
+	else if (!pfce_addressable(sg_dma_address(src), len) ||
+		 !pfce_addressable(sg_dma_address(dst), len))
 		atomic64_inc(&pfce->stats.bounce_addr);
+	else
+		atomic64_inc(&pfce->stats.bounce_align);
 	atomic64_add(len, &pfce->stats.bounce_bytes);
 
 	/*
-	 * Either fragmented or out of the engine's reach, so the mappings are of
-	 * no use. Drop them and gather the payload into the buffers that are
-	 * already mapped, contiguous and known to be addressable.
+	 * Fragmented, unreachable or misaligned, so the mappings are of no use.
+	 * Drop them and gather the payload into the bounce buffers.
 	 */
 	if (sr->inplace) {
-		dma_unmap_sg(pfce->dev, src, src_nents, DMA_BIDIRECTIONAL);
+		dma_unmap_sg(pfce->dev, src, src_cnt, DMA_BIDIRECTIONAL);
 	} else {
-		dma_unmap_sg(pfce->dev, dst, dst_nents, DMA_FROM_DEVICE);
-		dma_unmap_sg(pfce->dev, src, src_nents, DMA_TO_DEVICE);
+		dma_unmap_sg(pfce->dev, dst, dst_cnt, DMA_FROM_DEVICE);
+		dma_unmap_sg(pfce->dev, src, src_cnt, DMA_TO_DEVICE);
 	}
 
 	/*
@@ -1206,8 +1232,11 @@ static void pfce_gcm_copy_out_tag(struct pfce_dev *pfce,
 
 static void pfce_hmac_copy_out_digest(struct pfce_dev *pfce, struct pfce_sw_req *sr);
 
-/* Release the mappings a slot holds and return it to the ring. */
-static void pfce_release_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
+/*
+ * Release the mappings a slot holds. Kept apart from freeing the slot so the
+ * GCM tag is written into the caller's list only after the unmap.
+ */
+static void pfce_unmap_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 {
 	if (sr->bounced) {
 		/*
@@ -1238,7 +1267,11 @@ static void pfce_release_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 		dma_unmap_sg(pfce->dev, sr->src_sg, sr->src_nents,
 			     DMA_TO_DEVICE);
 	}
+}
 
+/* Return an unmapped slot to the ring. */
+static void pfce_free_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
+{
 	/*
 	 * Marking the slot free is what allows the producer to claim it again,
 	 * so it has to happen under the lock the producer inspects it under, and
@@ -1251,6 +1284,13 @@ static void pfce_release_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
 		sr->state = SR_FREE;
 		pfce->sw_ring.occupancy--;
 	}
+}
+
+/* Release the mappings a slot holds and return it to the ring. */
+static void pfce_release_slot(struct pfce_dev *pfce, struct pfce_sw_req *sr)
+{
+	pfce_unmap_slot(pfce, sr);
+	pfce_free_slot(pfce, sr);
 }
 
 /*
@@ -1533,10 +1573,13 @@ static void pfce_reap(struct pfce_dev *pfce)
 		if (!err && sr->chain_mode == PFCE_AES_CHAIN_CTR)
 			pfce_ctr_advance_iv(sr);
 
+		/* Unmap first: the tag below may share an entry with the payload. */
+		pfce_unmap_slot(pfce, sr);
+
 		/*
 		 * The tag firmware produced for an encrypt lives in the staging
 		 * buffer, and belongs at the end of the caller's destination
-		 * scatterlist. Copied before the slot is released, because that
+		 * scatterlist. Copied before the slot is freed, because that
 		 * is what hands the buffer to the next request.
 		 */
 		if (!err && pfce_is_aead(sr->chain_mode) && sr->encrypt)
@@ -1544,7 +1587,7 @@ static void pfce_reap(struct pfce_dev *pfce)
 
 		/*
 		 * Likewise the digest of a hash, which firmware leaves in the
-		 * staging buffer. Copied before the slot is released, for the
+		 * staging buffer. Copied before the slot is freed, for the
 		 * same reason.
 		 */
 		if (!err && pfce_is_ahash(sr->chain_mode))
@@ -1552,7 +1595,7 @@ static void pfce_reap(struct pfce_dev *pfce)
 
 		mode = sr->chain_mode;
 		req = sr->req;
-		pfce_release_slot(pfce, sr);
+		pfce_free_slot(pfce, sr);
 		pfce_finalize(pfce->engine, mode, req, err);
 	}
 }
@@ -1870,47 +1913,12 @@ static void pfce_gcm_stage_aad_and_tag(struct pfce_dev *pfce,
 	}
 }
 
-/*
- * True when the payload occupies a scatterlist entry of its own, with the
- * associated data ending exactly where that entry starts and the entry holding
- * exactly @payload_len bytes.
- *
- * The descriptor names the payload by address and length, so it cannot
- * describe a payload that shares an entry with the associated data before it
- * or the tag after it. Checking the layout here is what lets the mapping path
- * stay the one the chaining modes use. On a decrypt the source tag must
- * therefore sit in a following entry, not in the payload one.
- */
-static bool pfce_gcm_payload_is_separate(struct scatterlist *sg, u32 assoclen,
-					 u32 payload_len,
-					 struct scatterlist **payload)
-{
-	unsigned int skipped = 0;
-
-	/* Walk whole entries until the associated data has been accounted for. */
-	while (sg && skipped < assoclen) {
-		skipped += sg->length;
-		sg = sg_next(sg);
-	}
-
-	if (skipped != assoclen || !sg)
-		return false;
-
-	if (sg->length != payload_len)
-		return false;
-
-	*payload = sg;
-
-	return true;
-}
-
 static int pfce_aead_do_one_req(struct crypto_engine *engine, void *areq)
 {
 	struct aead_request *req = aead_request_cast(areq);
 	struct crypto_aead *tfm = crypto_aead_reqtfm(req);
 	struct pfce_aead_req_ctx *rctx = aead_request_ctx(req);
 	struct pfce_cipher_ctx *ctx = crypto_aead_ctx(tfm);
-	struct scatterlist *src_payload, *dst_payload;
 	struct pfce_dev *pfce = ctx->pfce;
 	struct pfce_sw_req *sr;
 	int ret;
@@ -1936,35 +1944,24 @@ static int pfce_aead_do_one_req(struct crypto_engine *engine, void *areq)
 				     : req->cryptlen - sr->taglen;
 
 	/*
-	 * Checked once the lengths are known, because the payload entry is
-	 * found by walking past the associated data. A layout the descriptor
-	 * cannot name is served in software instead.
-	 *
-	 * The source and destination are walked separately and against
-	 * different lengths: on a decrypt the source carries the tag after the
-	 * payload while the destination does not, and on an encrypt it is the
-	 * other way round. An in-place request has one list, so the two walks
-	 * would disagree about the entry length; it is given the source walk
-	 * only, which is the list the engine both reads and writes.
+	 * Reject lists shorter than the request lengths, including the tag
+	 * room an encrypt needs in the destination, before walking them.
 	 */
-	if (req->src == req->dst) {
-		if (!pfce_gcm_payload_is_separate(req->src, sr->aadlen,
-						  sr->cryptlen, &src_payload))
-			goto fallback_layout;
-
-		dst_payload = src_payload;
-	} else {
-		if (!pfce_gcm_payload_is_separate(req->src, sr->aadlen,
-						  sr->cryptlen, &src_payload))
-			goto fallback_layout;
-
-		if (!pfce_gcm_payload_is_separate(req->dst, sr->aadlen,
-						  sr->cryptlen, &dst_payload))
-			goto fallback_layout;
+	if (sg_nents_for_len(req->src, sr->aadlen + req->cryptlen) < 0 ||
+	    sg_nents_for_len(req->dst, sr->aadlen + sr->cryptlen +
+			     (rctx->encrypt ? sr->taglen : 0)) < 0) {
+		pfce_drop_slot(pfce, sr);
+		pfce_finalize(engine, ctx->chain_mode, req, -EINVAL);
+		return 0;
 	}
 
-	sr->src_sg = src_payload;
-	sr->dst_sg = dst_payload;
+	/* Locate the payload past the associated data. */
+	sr->src_sg = scatterwalk_ffwd(rctx->src_ffwd, req->src, sr->aadlen);
+	sr->dst_sg = req->src == req->dst ? sr->src_sg :
+		     scatterwalk_ffwd(rctx->dst_ffwd, req->dst, sr->aadlen);
+
+	/* Stage before mapping: AAD and tag may share entries with the payload. */
+	pfce_gcm_stage_aad_and_tag(pfce, sr);
 
 	ret = pfce_map_request(pfce, sr);
 	if (ret) {
@@ -1973,17 +1970,7 @@ static int pfce_aead_do_one_req(struct crypto_engine *engine, void *areq)
 		return 0;
 	}
 
-	pfce_gcm_stage_aad_and_tag(pfce, sr);
-
 	pfce_publish_slot(pfce, sr);
-
-	return 0;
-
-fallback_layout:
-	pfce_drop_slot(pfce, sr);
-	rctx->fb_reason = PFCE_FB_LAYOUT;
-	pfce_finalize(engine, ctx->chain_mode, req,
-		      pfce_fallback_aead_crypt(req));
 
 	return 0;
 }
@@ -2167,17 +2154,17 @@ static int pfce_aead_crypt(struct aead_request *req, bool encrypt)
 	 * the fallback rather than being split, which keeps the single counter
 	 * and the single tag in one implementation.
 	 *
-	 * The associated data is bounded too, because it is staged through a
-	 * buffer of its own.
+	 * The associated data must be the one length firmware supports.
 	 */
 	rctx->use_fallback = true;
 	if (!ctx->key_valid)
 		rctx->fb_reason = PFCE_FB_NO_KEY;
 	else if (!payload || !IS_ALIGNED(payload, AES_BLOCK_SIZE))
 		rctx->fb_reason = PFCE_FB_UNALIGNED;
-	else if (payload > PFCE_MAX_BUFFER_SIZE ||
-		 req->assoclen > PFCE_MAX_AAD_SIZE)
+	else if (payload > PFCE_MAX_BUFFER_SIZE)
 		rctx->fb_reason = PFCE_FB_TOO_BIG;
+	else if (req->assoclen != PFCE_GCM_AAD_SIZE)
+		rctx->fb_reason = PFCE_FB_AAD;
 	else
 		rctx->use_fallback = false;
 
@@ -2727,15 +2714,18 @@ static void pfce_stats_show_paths(struct seq_file *sf, struct pfce_dev *pfce)
 	u64 direct = atomic64_read(&pfce->stats.direct);
 	u64 frag = atomic64_read(&pfce->stats.bounce_frag);
 	u64 addr = atomic64_read(&pfce->stats.bounce_addr);
+	u64 align = atomic64_read(&pfce->stats.bounce_align);
 	u64 bytes = atomic64_read(&pfce->stats.bounce_bytes);
-	u64 mapped = direct + frag + addr;
+	u64 bounce = frag + addr + align;
+	u64 mapped = direct + bounce;
 
 	seq_printf(sf, "direct\t\t%llu\t%llu%%\n", direct,
 		   mapped ? direct * 100 / mapped : 0);
-	seq_printf(sf, "bounce\t\t%llu\t%llu%%\n", frag + addr,
-		   mapped ? (frag + addr) * 100 / mapped : 0);
+	seq_printf(sf, "bounce\t\t%llu\t%llu%%\n", bounce,
+		   mapped ? bounce * 100 / mapped : 0);
 	seq_printf(sf, "  frag\t\t%llu\n", frag);
 	seq_printf(sf, "  addr\t\t%llu\n", addr);
+	seq_printf(sf, "  align\t\t%llu\n", align);
 	seq_printf(sf, "bounce_bytes\t%llu\n", bytes);
 }
 
@@ -2923,6 +2913,7 @@ static ssize_t pfce_stats_write(struct file *file, const char __user *buf,
 	atomic64_set(&pfce->stats.direct, 0);
 	atomic64_set(&pfce->stats.bounce_frag, 0);
 	atomic64_set(&pfce->stats.bounce_addr, 0);
+	atomic64_set(&pfce->stats.bounce_align, 0);
 	atomic64_set(&pfce->stats.bounce_bytes, 0);
 
 	for (i = 0; i < PFCE_FB_REASONS; i++)
@@ -3024,12 +3015,12 @@ static int pfce_alloc_sw_ring(struct pfce_dev *pfce)
 		 * Allocated non-coherent, i.e. CPU-cached. The device is not
 		 * cache-coherent, so a coherent allocation would be mapped
 		 * uncached and every copy through it, the copy of the result
-		 * back to the caller in pfce_release_slot() above all, would
+		 * back to the caller in pfce_unmap_slot() above all, would
 		 * run at uncached speed. That copy is what bounds throughput
 		 * once a payload spans pages. The cost is explicit syncs:
 		 *  - pfce_map_request(): for_device on @bounce_src
 		 *    (DMA_TO_DEVICE) and on @bounce_dst (DMA_FROM_DEVICE)
-		 *  - pfce_release_slot(): for_cpu on @bounce_dst
+		 *  - pfce_unmap_slot(): for_cpu on @bounce_dst
 		 *    (DMA_FROM_DEVICE)
 		 */
 		sr->bounce_src = dma_alloc_noncoherent(pfce->dev,
@@ -3054,7 +3045,7 @@ static int pfce_alloc_sw_ring(struct pfce_dev *pfce)
 		 * serve a GCM request, and kept for the lifetime of the device
 		 * like the bounce buffers above.
 		 */
-		sr->aad = dmam_alloc_coherent(pfce->dev, PFCE_MAX_AAD_SIZE,
+		sr->aad = dmam_alloc_coherent(pfce->dev, PFCE_GCM_AAD_SIZE,
 					      &sr->aad_dma, GFP_KERNEL);
 		if (!sr->aad)
 			return -ENOMEM;
