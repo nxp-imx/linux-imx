@@ -203,3 +203,53 @@ int se_close_session(struct se_if_priv *priv, u32 session_hdl)
 exit:
 	return ret;
 }
+
+/*
+ * se_close_storage() - prepare and send the command to close storage
+ * @priv: SE interface private data.
+ * @storage_hdl: storage handle returned by the storage open.
+ *
+ * Sent on the internal context, like se_close_session().
+ *
+ * Return: 0 if firmware closed the storage, a negative error otherwise.
+ */
+int se_close_storage(struct se_if_priv *priv, u32 storage_hdl)
+{
+	struct se_api_msg *tx_msg __free(kfree) = NULL;
+	struct se_api_msg *rx_msg __free(kfree) = NULL;
+	int ret;
+
+	if (!priv)
+		return -EINVAL;
+
+	tx_msg = kzalloc(ELE_STORAGE_CLOSE_REQ_SZ, GFP_KERNEL);
+	if (!tx_msg)
+		return -ENOMEM;
+
+	rx_msg = kzalloc(ELE_STORAGE_CLOSE_RSP_SZ, GFP_KERNEL);
+	if (!rx_msg)
+		return -ENOMEM;
+
+	ret = se_fill_cmd_msg_hdr(priv,
+				  (struct se_msg_hdr *)&tx_msg->header,
+				  ELE_STORAGE_CLOSE_REQ,
+				  ELE_STORAGE_CLOSE_REQ_SZ,
+				  false);
+	if (ret)
+		return ret;
+
+	tx_msg->data[0] = storage_hdl;
+	ret = ele_msg_send_rcv(priv->priv_dev_ctx,
+			       tx_msg,
+			       ELE_STORAGE_CLOSE_REQ_SZ,
+			       rx_msg,
+			       ELE_STORAGE_CLOSE_RSP_SZ);
+	if (ret < 0 && ret != -EINTR)
+		return ret;
+
+	return se_val_rsp_hdr_n_status(priv,
+				       rx_msg,
+				       ELE_STORAGE_CLOSE_REQ,
+				       ELE_STORAGE_CLOSE_RSP_SZ,
+				       false);
+}

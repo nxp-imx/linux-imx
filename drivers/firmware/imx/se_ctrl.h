@@ -67,6 +67,8 @@ struct se_clbk_handle {
 struct se_deferred_close {
 	struct list_head link;
 	u32 sess_hdl;
+	/* Firmware storage service opened on the session, closed first. */
+	u32 strg_hdl;
 };
 
 /*
@@ -152,6 +154,13 @@ struct se_if_device_ctx {
 	struct miscdevice *miscdev;
 	const char *devname;
 	u32 sess_hdl;
+	/*
+	 * Storage handle returned by a successful storage open sent on this
+	 * context. Set and cleared in manage_strg_hdl(). A context holding a
+	 * storage handle is the command receiver, see
+	 * set_dev_ctx_as_command_receiver().
+	 */
+	u32 strg_hdl;
 
 	struct mutex fops_lock;
 
@@ -232,6 +241,13 @@ struct se_if_priv {
 	 * command is still processing. (response is awaited)
 	 */
 	struct mutex se_if_cmd_lock;
+	/*
+	 * Serialises the command-receiver state across contexts:
+	 * set_dev_ctx_as_command_receiver(), unset_dev_ctx_as_command_receiver()
+	 * and check_cmd_rcvr_status(). The receiver fields themselves are
+	 * also written under clbk_rx_lock, which se_if_rx_callback() takes.
+	 */
+	struct mutex cmd_rcvr_lock;
 	/*
 	 * Circuit breaker: set on timeout, cleared when ELE responds.
 	 * Prevents hammering ELE when it's overloaded (OP-TEE contention).
@@ -317,6 +333,9 @@ void se_dev_ctx_shared_mem_cleanup(struct se_if_device_ctx *dev_ctx);
 int se_reserve_msg_if(struct se_if_priv *priv);
 void se_release_msg_if(struct se_if_priv *priv);
 void se_kick_deferred_close(struct se_if_priv *priv);
+int set_dev_ctx_as_command_receiver(struct se_if_device_ctx *dev_ctx);
+void unset_dev_ctx_as_command_receiver(struct se_if_device_ctx *dev_ctx);
+int check_cmd_rcvr_status(struct se_if_device_ctx *dev_ctx);
 void se_mark_fw_busy(struct se_if_priv *priv, struct se_if_device_ctx *dev_ctx);
 void se_snapshot_late_rsp(struct se_if_priv *priv, void *msg, u32 msg_sz);
 void se_queue_fw_busy_recovery(struct se_if_priv *priv);
