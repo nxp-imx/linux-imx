@@ -2551,6 +2551,7 @@
   skb_trim
   skb_tstamp_tx
   sk_skb_reason_drop
+  smp_call_function_single_async
   snd_card_free
   snd_card_new
   snd_card_register
