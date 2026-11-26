@@ -107,9 +107,15 @@ struct se_time_frame {
 #define SE_IOCTL			0x0A /* like MISC_MAJOR. */
 
 /*
- * ioctl to designated the current fd as logical-reciever.
- * This is ioctl is send when the nvm-daemon, a slave to the
- * firmware is started by the user.
+ * ioctl to query the command-receiver (NVM) status of the current fd.
+ *
+ * The fd that opens storage with a successful storage-open command becomes
+ * the command receiver at that point, and stops being it when its storage
+ * is closed. This ioctl no longer registers anything; it returns:
+ *   0       - this fd is the command receiver
+ *   -EBUSY  - another fd is the command receiver
+ *   -EINVAL - storage is not open on this fd
+ *   -ENXIO  - storage is open on this fd but registration failed
  */
 #define SE_IOCTL_ENABLE_CMD_RCV	_IO(SE_IOCTL, 0x01)
 

@@ -500,13 +500,13 @@ void se_if_rx_callback(struct mbox_client *mbox_cl, void *msg)
 		se_clbk_hdl = &priv->cmd_receiver_clbk_hdl;
 
 		/*
-		 * The command receiver installs rx_msg and dev_ctx from
-		 * SE_IOCTL_ENABLE_CMD_RCV. FW can send a storage command
-		 * before that happens, for example while nvm_daemon is still
-		 * starting up and has sent STORAGE_OPEN but not yet registered.
-		 * Test both fields under clbk_rx_lock and drop the command if
-		 * no receiver is registered, rather than copying into a NULL
-		 * buffer from interrupt context.
+		 * rx_msg and dev_ctx are installed by
+		 * set_dev_ctx_as_command_receiver() when a storage open
+		 * succeeds, and retired once the storage close has been
+		 * answered, so a storage command normally always finds a
+		 * receiver. Test both fields under clbk_rx_lock and drop the
+		 * command if none is registered, rather than copying into a
+		 * NULL buffer from interrupt context.
 		 */
 		spin_lock_irqsave(&priv->clbk_rx_lock, flags);
 		if (!se_clbk_hdl->dev_ctx || !se_clbk_hdl->rx_msg) {
@@ -524,7 +524,7 @@ void se_if_rx_callback(struct mbox_client *mbox_cl, void *msg)
 
 		/*
 		 * The receiver buffer is pre-allocated at MAX_NVM_MSG_LEN by
-		 * SE_IOCTL_ENABLE_CMD_RCV, because NVM commands are initiated
+		 * set_dev_ctx_as_command_receiver(), because NVM commands are initiated
 		 * by FW and their size is only known here. The header size
 		 * field can describe up to 1020 bytes, so clamp the copy to
 		 * the buffer. Snapshot devname under the lock so the error can

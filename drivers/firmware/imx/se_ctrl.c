@@ -1859,6 +1859,168 @@ static int init_device_context(struct se_if_priv *priv, int ch_id,
 }
 
 static void se_forget_deferred_close(struct se_if_priv *priv, u32 sess_hdl);
+static void se_forget_deferred_strg_close(struct se_if_priv *priv, u32 strg_hdl);
+
+/*
+ * check_cmd_rcvr_status() - command-receiver state of @dev_ctx.
+ * @dev_ctx: context to check.
+ *
+ * Caller must hold priv->cmd_rcvr_lock.
+ *
+ * Return:
+ *   0        - @dev_ctx is the registered command receiver
+ *   -EBUSY   - another context is the command receiver
+ *   -EINVAL  - @dev_ctx has no storage handle: storage is not open on it
+ *   -ENXIO   - @dev_ctx holds a storage handle but is not registered yet
+ */
+int check_cmd_rcvr_status(struct se_if_device_ctx *dev_ctx)
+{
+	struct se_if_priv *priv = dev_ctx->priv;
+
+	lockdep_assert_held(&priv->cmd_rcvr_lock);
+
+	if (priv->cmd_receiver_clbk_hdl.dev_ctx == dev_ctx)
+		return 0;
+
+	if (priv->cmd_receiver_clbk_hdl.dev_ctx)
+		return -EBUSY;
+
+	if (!dev_ctx->strg_hdl)
+		return -EINVAL;
+
+	return -ENXIO;
+}
+
+/*
+ * set_dev_ctx_as_command_receiver() - make @dev_ctx the command receiver.
+ * @dev_ctx: context that has just opened storage.
+ *
+ * Firmware sends storage commands as soon as storage is open, so the
+ * receiver is registered from the successful storage-open response rather
+ * than from a separate ioctl, which left a window in which those commands
+ * had nowhere to go. The buffer is published before the context, both under
+ * clbk_rx_lock, so se_if_rx_callback() never sees a receiver without one.
+ *
+ * Return: 0 on success or if already registered, -EBUSY if another context
+ * is the receiver, -EINVAL without a storage handle, -ENOMEM.
+ */
+int set_dev_ctx_as_command_receiver(struct se_if_device_ctx *dev_ctx)
+{
+	struct se_if_priv *priv = dev_ctx->priv;
+	struct se_clbk_handle *se_clbk_hdl = &priv->cmd_receiver_clbk_hdl;
+	struct se_api_msg *new_rx_msg = NULL;
+	void *stale_rx_msg = NULL;
+	unsigned long flags;
+	int ret;
+
+	guard(mutex)(&priv->cmd_rcvr_lock);
+
+	ret = check_cmd_rcvr_status(dev_ctx);
+	if (ret != -ENXIO)
+		return ret;
+
+	new_rx_msg = kzalloc(MAX_NVM_MSG_LEN, GFP_KERNEL);
+	if (!new_rx_msg)
+		return -ENOMEM;
+
+	spin_lock_irqsave(&priv->clbk_rx_lock, flags);
+	stale_rx_msg = se_clbk_hdl->rx_msg;
+	se_clbk_hdl->rx_msg = new_rx_msg;
+	se_clbk_hdl->rx_msg_sz = MAX_NVM_MSG_LEN;
+	reinit_completion(&se_clbk_hdl->done);
+	se_clbk_hdl->dev_ctx = dev_ctx;
+	spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
+
+	/* No receiver was registered, so nothing can be using it. */
+	kfree(stale_rx_msg);
+	se_dump_to_logfl(dev_ctx, SE_DUMP_KDEBUG_BUFS, 0,
+			 "%s registered as command receiver", dev_ctx->devname);
+
+	return 0;
+}
+
+/*
+ * unset_dev_ctx_as_command_receiver() - retire @dev_ctx as command receiver.
+ * @dev_ctx: context whose storage has been closed.
+ *
+ * Called once firmware has confirmed the storage close, so that firmware
+ * sends no further storage command to this context, and when the context is
+ * released. A no-op if @dev_ctx is not the receiver. Retires the context and
+ * its buffer under clbk_rx_lock, so se_if_rx_callback() cannot pass its test
+ * and then write into the buffer freed here, and wakes a reader still
+ * waiting for a command.
+ */
+void unset_dev_ctx_as_command_receiver(struct se_if_device_ctx *dev_ctx)
+{
+	struct se_if_priv *priv = dev_ctx->priv;
+	struct se_clbk_handle *se_clbk_hdl = &priv->cmd_receiver_clbk_hdl;
+	void *old_rx_msg;
+	unsigned long flags;
+
+	guard(mutex)(&priv->cmd_rcvr_lock);
+
+	if (se_clbk_hdl->dev_ctx != dev_ctx)
+		return;
+
+	spin_lock_irqsave(&priv->clbk_rx_lock, flags);
+	old_rx_msg = se_clbk_hdl->rx_msg;
+	se_clbk_hdl->dev_ctx = NULL;
+	se_clbk_hdl->rx_msg = NULL;
+	se_clbk_hdl->rx_msg_sz = 0;
+	spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
+
+	kfree(old_rx_msg);
+	complete_all(&se_clbk_hdl->done);
+	se_dump_to_logfl(dev_ctx, SE_DUMP_KDEBUG_BUFS, 0,
+			 "%s unregistered as command receiver", dev_ctx->devname);
+}
+
+/*
+ * manage_strg_hdl() - track storage open/close sent from user space.
+ * @dev_ctx: context the command was sent on.
+ * @rx_msg: firmware response, already checked by se_val_rsp_hdr_n_status().
+ *
+ * A successful storage open records the handle and registers @dev_ctx as
+ * the command receiver. If another context is already the receiver, the
+ * storage just opened is closed again so that firmware does not keep a
+ * handle nobody serves. A successful storage close retires the receiver.
+ *
+ * Return: 0, or the registration error reported to user space.
+ */
+static int manage_strg_hdl(struct se_if_device_ctx *dev_ctx,
+			   struct se_api_msg *rx_msg, u32 rx_msg_sz)
+{
+	struct se_if_priv *priv = dev_ctx->priv;
+	int ret;
+
+	switch (rx_msg->header.command) {
+	case ELE_STORAGE_OPEN_REQ:
+		/* The handle is data[1]; do not read past the caller's buffer. */
+		if (rx_msg_sz < ELE_STORAGE_OPEN_RSP_SZ)
+			return -EINVAL;
+		dev_ctx->strg_hdl = rx_msg->data[1];
+		/* Firmware reissued the handle: a queued close would end it. */
+		se_forget_deferred_strg_close(priv, dev_ctx->strg_hdl);
+		ret = set_dev_ctx_as_command_receiver(dev_ctx);
+		if (ret) {
+			dev_err(priv->dev,
+				"%s: failed[%d] to register as command receiver.\n",
+				dev_ctx->devname, ret);
+			if (se_close_storage(priv, dev_ctx->strg_hdl))
+				dev_err(priv->dev, "%s: failed to close storage 0x%x.\n",
+					dev_ctx->devname, dev_ctx->strg_hdl);
+			dev_ctx->strg_hdl = 0;
+			return ret;
+		}
+		break;
+	case ELE_STORAGE_CLOSE_REQ:
+		unset_dev_ctx_as_command_receiver(dev_ctx);
+		dev_ctx->strg_hdl = 0;
+		break;
+	}
+
+	return 0;
+}
 
 static void manage_sess_hdl(struct se_if_device_ctx *dev_ctx, struct se_api_msg *rx_msg)
 {
@@ -1920,6 +2082,19 @@ static int se_ioctl_cmd_snd_rcv_rsp_handler(struct se_if_device_ctx *dev_ctx,
 		goto exit;
 	}
 
+	/*
+	 * One storage per context: a second open would make firmware allocate
+	 * another handle while this context already holds one and is the
+	 * command receiver for it, and the first handle would then be lost.
+	 * Refuse it before it reaches firmware.
+	 */
+	if (tx_msg->header.command == ELE_STORAGE_OPEN_REQ && dev_ctx->strg_hdl) {
+		dev_err(priv->dev, "%s: storage already open (0x%x).\n",
+			dev_ctx->devname, dev_ctx->strg_hdl);
+		err = -EEXIST;
+		goto exit;
+	}
+
 	if (tx_msg->header.ver == priv->if_defs->fw_api_ver &&
 	    get_load_fw_instance(priv) &&
 	    !get_load_fw_instance(priv)->is_fw_loaded) {
@@ -1948,6 +2123,14 @@ static int se_ioctl_cmd_snd_rcv_rsp_handler(struct se_if_device_ctx *dev_ctx,
 	if (!rsp_status_err && (rx_msg->header.command == SE_OPEN_SESS_REQ ||
 				rx_msg->header.command == SE_CLOSE_SESS_REQ))
 		manage_sess_hdl(dev_ctx, rx_msg);
+
+	if (!rsp_status_err && (rx_msg->header.command == ELE_STORAGE_OPEN_REQ ||
+				rx_msg->header.command == ELE_STORAGE_CLOSE_REQ)) {
+		err = manage_strg_hdl(dev_ctx, rx_msg,
+				      cmd_snd_rcv_rsp_info.rx_buf_sz);
+		if (err)
+			goto exit;
+	}
 
 	dev_dbg(priv->dev,
 		"%s: %s %s\n",
@@ -2785,6 +2968,31 @@ static void se_deferred_close_work(struct work_struct *work)
 		if (!dc)
 			return;
 
+		/*
+		 * Close the storage before the session it was opened on. A
+		 * storage close that the interface refused is retried like a
+		 * session close; once firmware has answered, the storage
+		 * handle is done with whatever the answer was.
+		 */
+		if (dc->strg_hdl) {
+			ret = se_close_storage(priv, dc->strg_hdl);
+			if (ret == -EBUSY || ret == -ETIMEDOUT) {
+				spin_lock_irqsave(&priv->deferred_close.lock, flags);
+				list_add(&dc->link, &priv->deferred_close.list);
+				spin_unlock_irqrestore(&priv->deferred_close.lock, flags);
+				return;
+			}
+			if (ret)
+				dev_err(priv->dev, "failed[%d] to close deferred storage 0x%x.\n",
+					ret, dc->strg_hdl);
+			dc->strg_hdl = 0;
+		}
+
+		if (!dc->sess_hdl) {
+			kfree(dc);
+			continue;
+		}
+
 		ret = se_close_session(priv, dc->sess_hdl);
 		if (ret == -EBUSY || ret == -ETIMEDOUT) {
 			/* Interface still unusable: keep it for the next kick. */
@@ -2829,6 +3037,28 @@ static void se_forget_deferred_close(struct se_if_priv *priv, u32 sess_hdl)
 }
 
 /*
+ * se_forget_deferred_strg_close() - drop a queued storage close for a
+ * reissued storage handle.
+ * @priv: SE interface private data.
+ * @strg_hdl: handle firmware has just returned for a new storage open.
+ *
+ * As for sessions: the handle is in use again, and closing it now would end
+ * the new owner's storage. Only the storage part of the queued entry is
+ * dropped; its session, if any, is still closed.
+ */
+static void se_forget_deferred_strg_close(struct se_if_priv *priv, u32 strg_hdl)
+{
+	struct se_deferred_close *dc;
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->deferred_close.lock, flags);
+	list_for_each_entry(dc, &priv->deferred_close.list, link)
+		if (dc->strg_hdl == strg_hdl)
+			dc->strg_hdl = 0;
+	spin_unlock_irqrestore(&priv->deferred_close.lock, flags);
+}
+
+/*
  * se_flush_deferred_close() - discard all queued closes, at teardown.
  * @priv: SE interface private data.
  *
@@ -2855,8 +3085,9 @@ static void se_flush_deferred_close(struct se_if_priv *priv)
 	spin_unlock_irqrestore(&priv->deferred_close.lock, flags);
 
 	list_for_each_entry_safe(dc, tmp, &all, link) {
-		dev_warn(priv->dev, "dropping deferred close of session 0x%x.\n",
-			 dc->sess_hdl);
+		dev_warn(priv->dev,
+			 "dropping deferred close of session 0x%x, storage 0x%x.\n",
+			 dc->sess_hdl, dc->strg_hdl);
 		kfree(dc);
 	}
 }
@@ -2864,12 +3095,14 @@ static void se_flush_deferred_close(struct se_if_priv *priv)
 /*
  * se_defer_close_session() - queue a session for se_deferred_close_work().
  * @priv: SE interface private data.
- * @sess_hdl: session handle to close.
+ * @sess_hdl: session handle to close, or 0.
+ * @strg_hdl: storage handle to close before the session, or 0.
  *
  * Return: 0 if queued, -ENODEV if the interface is being torn down,
  * -ENOMEM on allocation failure.
  */
-static int se_defer_close_session(struct se_if_priv *priv, u32 sess_hdl)
+static int se_defer_close_session(struct se_if_priv *priv, u32 sess_hdl,
+				  u32 strg_hdl)
 {
 	struct se_deferred_close *dc;
 	unsigned long flags;
@@ -2879,6 +3112,7 @@ static int se_defer_close_session(struct se_if_priv *priv, u32 sess_hdl)
 		return -ENOMEM;
 
 	dc->sess_hdl = sess_hdl;
+	dc->strg_hdl = strg_hdl;
 
 	spin_lock_irqsave(&priv->deferred_close.lock, flags);
 	if (priv->deferred_close.dying) {
@@ -2930,11 +3164,33 @@ static int se_if_fops_close(struct inode *nd, struct file *fp)
 	 * task hands the handle to se_deferred_close_work() and returns, so
 	 * that it never sleeps behind se_if_cmd_lock, and the close is still
 	 * sent once the interface is free.
+	 *
+	 * A storage handle is closed the same way and before the session, and
+	 * the context stays the command receiver until then: firmware may
+	 * still send a storage command up to the storage close, and it must
+	 * find a receiver rather than be dropped.
 	 */
-	if (dev_ctx->sess_hdl) {
+	if (dev_ctx->sess_hdl || dev_ctx->strg_hdl) {
 		bool defer = current->flags & (PF_EXITING | PF_KTHREAD);
 
-		if (!defer) {
+		if (!defer && dev_ctx->strg_hdl) {
+			int ret = se_close_storage(priv, dev_ctx->strg_hdl);
+
+			/* Same rules as for the session close below. */
+			if (ret == -EBUSY || ret == -ETIMEDOUT)
+				defer = true;
+			else if (ret == -EINTR)
+				dev_err(priv->dev,
+					"%s: interrupted closing storage 0x%x.\n",
+					dev_ctx->devname, dev_ctx->strg_hdl);
+			else if (ret)
+				dev_err(priv->dev, "%s: failed to close storage 0x%x.\n",
+					dev_ctx->devname, dev_ctx->strg_hdl);
+			if (!defer)
+				dev_ctx->strg_hdl = 0;
+		}
+
+		if (!defer && dev_ctx->sess_hdl) {
 			int ret = se_close_session(priv, dev_ctx->sess_hdl);
 
 			/*
@@ -2964,35 +3220,21 @@ static int se_if_fops_close(struct inode *nd, struct file *fp)
 				dev_err(priv->dev, "failed to close session.\n");
 		}
 
-		if (defer && se_defer_close_session(priv, dev_ctx->sess_hdl))
-			dev_err(priv->dev, "%s: failed to defer close of session 0x%x.\n",
-				dev_ctx->devname, dev_ctx->sess_hdl);
+		if (defer && se_defer_close_session(priv, dev_ctx->sess_hdl,
+						    dev_ctx->strg_hdl))
+			dev_err(priv->dev,
+				"%s: failed to defer close of session 0x%x, storage 0x%x.\n",
+				dev_ctx->devname, dev_ctx->sess_hdl, dev_ctx->strg_hdl);
 
 		dev_ctx->sess_hdl = 0;
+		dev_ctx->strg_hdl = 0;
 	}
 
-	/* check if this device was registered as command receiver. */
-	if (priv->cmd_receiver_clbk_hdl.dev_ctx == dev_ctx) {
-		void *rx_msg;
-		unsigned long flags;
-
-		/*
-		 * se_if_rx_callback() tests dev_ctx and rx_msg under
-		 * clbk_rx_lock before copying a firmware command into the
-		 * buffer. Retire both under the same lock so the interrupt
-		 * handler cannot pass that test and then write into memory
-		 * this function is about to free, and free the buffer only
-		 * after the lock has been dropped.
-		 */
-		spin_lock_irqsave(&priv->clbk_rx_lock, flags);
-		priv->cmd_receiver_clbk_hdl.dev_ctx = NULL;
-		rx_msg = priv->cmd_receiver_clbk_hdl.rx_msg;
-		priv->cmd_receiver_clbk_hdl.rx_msg = NULL;
-		priv->cmd_receiver_clbk_hdl.rx_msg_sz = 0;
-		spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
-
-		kfree(rx_msg);
-	}
+	/*
+	 * The storage is closed, or its close is queued and nobody will read
+	 * from this context any more: retire it as command receiver.
+	 */
+	unset_dev_ctx_as_command_receiver(dev_ctx);
 
 	se_dev_ctx_shared_mem_cleanup(dev_ctx);
 	cleanup_se_shared_mem(dev_ctx, false);
@@ -3023,44 +3265,17 @@ static long se_ioctl(struct file *fp, unsigned int cmd, unsigned long arg)
 
 	switch (cmd) {
 	case SE_IOCTL_ENABLE_CMD_RCV:
-		if (!priv->cmd_receiver_clbk_hdl.dev_ctx) {
-			void *stale_rx_msg;
-			unsigned long flags;
-			void *rx_msg;
-
-			rx_msg = kzalloc(MAX_NVM_MSG_LEN, GFP_KERNEL);
-			if (!rx_msg) {
-				err = -ENOMEM;
-				break;
-			}
-			/*
-			 * Publish the buffer before the context, under
-			 * clbk_rx_lock, so se_if_rx_callback() can never see a
-			 * registered receiver whose buffer is not there yet.
-			 * The handler tests both under this lock.
-			 */
-			spin_lock_irqsave(&priv->clbk_rx_lock, flags);
-			if (priv->cmd_receiver_clbk_hdl.dev_ctx) {
-				spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
-				kfree(rx_msg);
-				err = -EBUSY;
-				break;
-			}
-			stale_rx_msg = priv->cmd_receiver_clbk_hdl.rx_msg;
-			priv->cmd_receiver_clbk_hdl.rx_msg = rx_msg;
-			priv->cmd_receiver_clbk_hdl.rx_msg_sz = MAX_NVM_MSG_LEN;
-			priv->cmd_receiver_clbk_hdl.dev_ctx = dev_ctx;
-			spin_unlock_irqrestore(&priv->clbk_rx_lock, flags);
-
-			/* No receiver was registered, so nothing can be using it. */
-			kfree(stale_rx_msg);
-			se_dump_to_logfl(dev_ctx,
-					SE_DUMP_KDEBUG_BUFS, 0,
-					"IOCTL: %s", "SE_IOCTL_ENABLE_CMD_RCV");
-			err = 0;
-		} else {
-			err = -EBUSY;
-		}
+		/*
+		 * The context is registered as command receiver when its
+		 * storage open succeeds, see manage_strg_hdl(). The ioctl
+		 * keeps its number for existing users and now reports that
+		 * state: 0 if this context is the receiver, -EBUSY if another
+		 * one is, -EINVAL if storage is not open on this context.
+		 */
+		scoped_guard(mutex, &priv->cmd_rcvr_lock)
+			err = check_cmd_rcvr_status(dev_ctx);
+		se_dump_to_logfl(dev_ctx, SE_DUMP_KDEBUG_BUFS, 0,
+				 "IOCTL: %s ret %d", "SE_IOCTL_ENABLE_CMD_RCV", err);
 		break;
 	case SE_IOCTL_GET_MU_INFO:
 		err = se_ioctl_get_mu_info(dev_ctx, arg);
@@ -3362,6 +3577,7 @@ static int se_if_probe(struct platform_device *pdev)
 		priv->mu_mem.shared_mem.dma_addr = (u64)priv->mu_mem.shared_mem.ptr;
 	}
 	mutex_init(&priv->se_if_cmd_lock);
+	mutex_init(&priv->cmd_rcvr_lock);
 	spin_lock_init(&priv->clbk_rx_lock);
 	mutex_init(&priv->msg_excl_flow.msg_excl_flow_lock);
 	spin_lock_init(&priv->msg_excl_flow.msg_excl_lock);
