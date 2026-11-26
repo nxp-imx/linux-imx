@@ -729,7 +729,7 @@ static irqreturn_t imx_mu_xfer_tx_isr(struct imx_mu_priv *priv,
 	}
 
 	if (priv->suspend)
-		pm_system_irq_wakeup(priv->irq[0]);
+		pm_system_wakeup();
 
 	return IRQ_HANDLED;
 
@@ -814,7 +814,7 @@ static irqreturn_t imx_mu_xfer_rx_isr(struct imx_mu_priv *priv,
 
 out:
 	if (priv->suspend)
-		pm_system_irq_wakeup(priv->irq[0]);
+		pm_system_wakeup();
 
 	return IRQ_HANDLED;
 }
