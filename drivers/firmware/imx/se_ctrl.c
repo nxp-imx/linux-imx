@@ -1935,9 +1935,10 @@ int set_dev_ctx_as_command_receiver(struct se_if_device_ctx *dev_ctx)
 
 	/* No receiver was registered, so nothing can be using it. */
 	kfree(stale_rx_msg);
+#ifndef CONFIG_IMX_GKI_FIX
 	se_dump_to_logfl(dev_ctx, SE_DUMP_KDEBUG_BUFS, 0,
 			 "%s registered as command receiver", dev_ctx->devname);
-
+#endif
 	return 0;
 }
 
@@ -1973,8 +1974,10 @@ void unset_dev_ctx_as_command_receiver(struct se_if_device_ctx *dev_ctx)
 
 	kfree(old_rx_msg);
 	complete_all(&se_clbk_hdl->done);
+#ifndef CONFIG_IMX_GKI_FIX
 	se_dump_to_logfl(dev_ctx, SE_DUMP_KDEBUG_BUFS, 0,
 			 "%s unregistered as command receiver", dev_ctx->devname);
+#endif
 }
 
 /*
