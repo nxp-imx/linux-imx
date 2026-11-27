@@ -392,7 +392,7 @@ static const struct mxc_isi_plat_data mxc_imx8qm_data = {
 	.reg_offset		= 0x10000,
 	.ier_reg		= &mxc_imx8_isi_ier_qm,
 	.set_thd		= &mxc_imx8_isi_thd_v1,
-	.buf_active_reverse	= true,
+	.buf_active_reverse	= false,
 	.has_36bit_dma		= false,
 };
 
