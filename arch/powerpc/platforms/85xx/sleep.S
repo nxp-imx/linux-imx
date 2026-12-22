@@ -939,13 +939,13 @@ deepsleep_start:
 	/* flush caches inside CPU */
 	LOAD_REG_ADDR(r3, cur_cpu_spec)
 	PPC_LL	r3, 0(r3)
-	PPC_LL	r3, CPU_FLUSH_CACHES(r3)
-	PPC_LCMPI  0, r3, 0
+	PPC_LL	r12, CPU_SPEC_DOWN_FLUSH(r3)
+	PPC_LCMPI  0, r12, 0
 	beq	6f
-#ifdef CONFIG_PPC64
-	PPC_LL	r3, 0(r3)
+#ifdef CONFIG_PPC64_ELF_ABI_V1
+	PPC_LL	r12, 0(r12)
 #endif
-	mtctr	r3
+	mtctr	r12
 	bctrl
 6:
 	/* Flush the CPC cache */
@@ -1140,25 +1140,27 @@ _GLOBAL(fsl_booke_deep_sleep_resume)
 	FSL_DIS_ALL_IRQ
 
 	/* switch to 64-bit mode */
-	bl	.enable_64b_mode
+	bl	enable_64b_mode
 
 	/* set TOC pointer */
-	bl	.relative_toc
+	bl	DOTSYM(relative_toc)
 
 	/* setup initial TLBs, switch to kernel space ... */
-	bl	.start_initialization_book3e
+	bl	DOTSYM(start_initialization_book3e)
 
 	/* address space changed, set TOC pointer again */
-	bl	.relative_toc
+	bl	DOTSYM(relative_toc)
 
 	/* call a cpu state restore handler */
 	LOAD_REG_ADDR(r23, cur_cpu_spec)
 	ld	r23,0(r23)
-	ld	r23,CPU_SPEC_RESTORE(r23)
-	cmpdi	0,r23,0
+	ld	r12,CPU_SPEC_RESTORE(r23)
+	cmpdi	0,r12,0
 	beq	1f
-	ld	r23,0(r23)
-	mtctr	r23
+#ifdef CONFIG_PPC64_ELF_ABI_V1
+	ld	r12,0(r12)
+#endif
+	mtctr	r12
 	bctrl
 1:
 	LOAD_REG_ADDR(r3, regs_buffer)
