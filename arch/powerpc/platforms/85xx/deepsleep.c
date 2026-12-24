@@ -40,6 +40,7 @@
 #include <sysdev/fsl_soc.h>
 #include <asm/machdep.h>
 #include <asm/fsl_pm.h>
+#include <asm/sections.h>
 
 #define SIZE_1MB	0x100000
 #define SIZE_2MB	0x200000
@@ -292,15 +293,12 @@ static void fsl_dp_law_restore(void *ccsr)
 
 static void fsl_dp_set_resume_pointer(void *ccsr_base)
 {
+	void *entry;
 	u32 resume_addr;
 
 	/* the bootloader will finally jump to this address to return kernel */
-#ifdef CONFIG_PPC32
-	resume_addr = (u32)(__pa(fsl_booke_deep_sleep_resume));
-#else
-	resume_addr = (u32)(__pa(*(u64 *)fsl_booke_deep_sleep_resume)
-			    & 0xffffffff);
-#endif
+	entry = dereference_function_descriptor(fsl_booke_deep_sleep_resume);
+	resume_addr = (u32)__pa(entry);
 
 	/* use the register SPARECR2 to save the resume address */
 	out_be32(ccsr_base + CCSR_SCFG_SPARECR2, resume_addr);

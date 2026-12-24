@@ -34,10 +34,11 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/suspend.h>
-#include <linux/of_platform.h>
 #include <linux/usb.h>
 
+#include <asm/cputable.h>
 #include <asm/fsl_pm.h>
 
 #define FSL_SLEEP		0x1
@@ -63,7 +64,6 @@ void fsl_set_power_except(struct device *dev, int on)
 	u32 pw_mask;
 	int ret;
 	struct device_node *mac_node;
-	const phandle *phandle_prop;
 
 	if (dev && !strncmp(dev->bus->name, "usb", 3)) {
 		struct usb_device *udev = container_of(dev,
@@ -78,12 +78,10 @@ void fsl_set_power_except(struct device *dev, int on)
 
 	if (ret) {
 		/* search fman mac node */
-		phandle_prop = of_get_property(dev->of_node, "fsl,fman-mac",
-					       NULL);
-		if (phandle_prop == NULL)
+		mac_node = of_parse_phandle(dev->of_node, "fsl,fman-mac", 0);
+		if (!mac_node)
 			goto err;
 
-		mac_node = of_find_node_by_phandle(*phandle_prop);
 		ret = of_property_read_u32_array(mac_node, "sleep", value, 2);
 		of_node_put(mac_node);
 		if (ret)
@@ -99,7 +97,7 @@ err:
 }
 EXPORT_SYMBOL_GPL(fsl_set_power_except);
 
-void qoriq_set_wakeup_source(struct device *dev, void *enable)
+static void qoriq_set_wakeup_source(struct device *dev, void *enable)
 {
 	if (!device_may_wakeup(dev))
 		return;
@@ -115,8 +113,8 @@ static int qoriq_suspend_enter(suspend_state_t state)
 	switch (state) {
 	case PM_SUSPEND_STANDBY:
 
-		if (cur_cpu_spec->cpu_flush_caches)
-			cur_cpu_spec->cpu_flush_caches();
+		if (cur_cpu_spec->cpu_down_flush)
+			cur_cpu_spec->cpu_down_flush();
 
 		ret = qoriq_pm_ops->plat_enter_sleep();
 
